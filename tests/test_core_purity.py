@@ -15,10 +15,16 @@ CORE = [p for p in SOURCES if "core" in p.relative_to(PACKAGE).parts]
 ENTRY = ROOT / "__init__.py"
 TESTS = sorted((ROOT / "tests").rglob("*.py"))
 LOCAL_NAMES = {PACKAGE.name} | {p.stem for p in SOURCES} | {"core"}
-STDLIB_FOR_CORE = {"__future__", "bisect", "dataclasses", "re", "struct", "typing"}
-FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle",
-                     "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
+STDLIB_FOR_CORE = {"__future__", "bisect", "dataclasses", "re", "struct", "types", "typing"}
+FORBIDDEN_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes",
+                     "pickle", "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
+FORBIDDEN_OS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink"}
+MUTABLE_FACTORIES = {"list", "dict", "set", "bytearray", "defaultdict", "OrderedDict", "deque", "Counter"}
+
+
+def forbidden_os_name(name):
+    return name in FORBIDDEN_OS or name.startswith(("exec", "spawn"))
 FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
 
@@ -87,33 +93,51 @@ def test_entry_point_shape():
 @pytest.mark.parametrize("path", SOURCES + [ENTRY], ids=lambda p: str(p.relative_to(ROOT)))
 def test_no_dangerous_code(path):
     tree = parse(path)
-    for _node, _level, module in imports(tree):
+    for node, _level, module in imports(tree):
         assert module.split(".")[0] not in FORBIDDEN_MODULES, f"{path.name} imports {module}"
+        if isinstance(node, ast.ImportFrom) and module == "os":
+            names = [alias.name for alias in node.names]
+            assert not [name for name in names if forbidden_os_name(name)], f"{path.name} imports os.{names}"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in FORBIDDEN_CALLS, f"{path.name} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                assert not (func.value.id == "os" and func.attr in {"system", "popen", "startfile"})
-                assert not (func.value.id == "os" and func.attr.startswith(("exec", "spawn")))
+                assert not (func.value.id == "os" and forbidden_os_name(func.attr)), f"{path.name} calls os.{func.attr}"
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
             assert not {a.name for a in node.names} & FORBIDDEN_TYPING
         if isinstance(node, ast.Name):
             assert node.id not in {"ExceptionGroup", "BaseExceptionGroup"}
 
 
+def test_the_forbidden_os_check_catches_every_variant():
+    for name in ("system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "execv", "execvpe", "spawnl",
+                 "spawnvpe"):
+        assert forbidden_os_name(name), name
+    for name in ("path", "getpid", "fspath", "environ", "replace"):
+        assert not forbidden_os_name(name), name
+
+
 def test_core_has_no_module_level_mutable_state():
-    """Core modules may define constants, but no module-level lists/dicts/sets that code mutates."""
+    """Core modules keep no module-level state: no list, dict or set binding at all (lookup tables are frozen
+    with ``types.MappingProxyType``, ``frozenset`` or tuples), and nothing is mutated in place."""
     for path in CORE:
         tree = parse(path)
         mutable = set()
         for node in tree.body:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name)]
                 value = node.value
-                if isinstance(value, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
-                    mutable |= {t.id for t in targets if isinstance(t, ast.Name)}
+                mutable |= set(names)  # no module-level name may be changed in place, whatever it holds
+                if names == ["__all__"]:
+                    continue  # the conventional export list
+                assert not isinstance(value, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)), \
+                    f"{path.name}:{node.lineno} binds module-level mutable state {names}"
+                if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                    assert value.func.id not in MUTABLE_FACTORIES, \
+                        f"{path.name}:{node.lineno} binds module-level mutable state {names}"
             if isinstance(node, ast.Global):
                 raise AssertionError(f"{path.name} uses global")
         for node in ast.walk(tree):

@@ -14,17 +14,23 @@ For every binary in ``<build>/bin`` this writes ``<output>/<name>.json.gz`` with
   every string literal, the run-time type names, the exception names and
   the C name and source module of every generated function.
 
+Before a fixture is written, :func:`sanitize.sanitize` keeps only what the
+Nim compiler generated from the test program and the MIT-licensed parts of
+the Nim standard library: the bytes and symbols of the C runtime and the
+other linked libraries are removed and build-machine paths are replaced
+(see ``sanitize.py``).
+
 Only the standard library is used.
 """
 
 import base64
-import gzip
 import hashlib
-import json
 import os
 import re
 import struct
 import sys
+
+from sanitize import dump, sanitize
 
 DATA_SECTIONS_ELF = (".rodata", ".data", ".data.rel.ro")
 DATA_SECTIONS_PE = (".rdata", ".data")
@@ -407,12 +413,12 @@ def main(build, out):
                           data=base64.b64encode(bytes(r["data"])).decode() if r["data"] is not None else None)
                      for r in regions],
             symbols=sorted(symbols), expected=facts)
-        blob = json.dumps(fixture, indent=None, separators=(",", ":"), sort_keys=True).encode()
+        fixture = sanitize(fixture)
         target = os.path.join(out, name + ".json.gz")
         with open(target, "wb") as handle:
-            handle.write(gzip.compress(blob, 9, mtime=0))
-        summary.append((name, len(data), os.path.getsize(target), len(symbols), len(facts["literals"]),
-                        len(facts["rtti"]), applied))
+            handle.write(dump(fixture))
+        summary.append((name, len(data), os.path.getsize(target), len(fixture["symbols"]),
+                        len(fixture["expected"]["literals"]), len(fixture["expected"]["rtti"]), applied))
     for row in summary:
         print("%-40s bin=%7d fixture=%6d syms=%5d lits=%4d rtti=%3d relocs=%d" % row)
 

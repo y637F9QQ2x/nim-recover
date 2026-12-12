@@ -101,7 +101,7 @@ def test_options_select_the_parts():
 
 
 def test_source_paths_give_the_version():
-    image = MemoryImage([Region(0, RUNTIME + b"/home/u/nim-2.2.10/lib/system/fatal.nim\0")])
+    image = MemoryImage([Region(0, RUNTIME + b"/opt/nim-2.2.10/lib/system/fatal.nim\0")])
     a = analyze(image, ())
     assert a.hints.nim_version == "2.2.10" and a.hints.version_range == "2.2.10"
     assert any("source paths" in r for r in a.hints.reasons)
@@ -121,6 +121,31 @@ def test_progress_and_cancel():
 
     with pytest.raises(AnalysisCancelled):
         analyze(MemoryImage(), _syms((1, "NimMain", True)), cancelled=later)
+
+
+def test_cancel_is_polled_for_every_symbol(monkeypatch):
+    """One crafted symbol takes about half a second to decode: Cancel used to wait for 256 of them."""
+    from nim_recover.core import recover
+    calls = {"demangle": 0}
+    real = recover.demangle
+
+    def counting(*args, **kwargs):
+        calls["demangle"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(recover, "demangle", counting)
+    symbol = "atm" + "minusdot" * 255 + "_Init000"
+    with pytest.raises(AnalysisCancelled):
+        analyze(MemoryImage(), [SymbolInput(i, symbol) for i in range(512)],
+                cancelled=lambda: calls["demangle"] > 0)
+    assert 1 <= calls["demangle"] <= 2
+
+
+def test_a_scan_stopped_by_its_candidate_cap_is_reported():
+    image = MemoryImage([Region(0x1000, (1 << 62).to_bytes(8, "little") * 5000)])
+    analysis = analyze(image, (), RecoverOptions(max_strings=1))
+    assert analysis.strings.truncated and analysis.strings.strings == ()
+    assert "the string literal scan stopped at a limit" in analysis.warnings
 
 
 def test_component_path():

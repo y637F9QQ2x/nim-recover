@@ -2,12 +2,15 @@
 
 import json
 
+import pytest
+
 from nim_recover.core.demangle import demangle
+from nim_recover.core.errors import AnalysisCancelled
 from nim_recover.core.image import MemoryImage, Region
 from nim_recover.core.recover import Entry, RecoverOptions, SymbolInput, analyze
-from nim_recover.core.report import (MAX_NAME, MAX_REPORT_STRINGS, applied_rows, export, function_names,
-                                     markdown_report, metadata_summary, plaintext_report, rtti_label, sanitize_name,
-                                     string_label)
+from nim_recover.core.report import (MAX_NAME, MAX_REPORT_STRINGS, METADATA_FORMAT, METADATA_VERSION, applied_rows,
+                                     export, function_names, markdown_report, metadata_summary, plaintext_report,
+                                     read_state, rtti_label, sanitize_name, string_label)
 from nim_recover.core.rtti import KIND_CHAIN, RttiName, TypeRef
 from nim_recover.core.strings import KIND_V2, NimString
 from test_core_strings import v2
@@ -107,8 +110,23 @@ def test_export_round_trips_through_json():
     assert export(_analysis(strings=False))["strings"] is None
 
 
+def test_export_can_be_cancelled():
+    """describe_value of a large literal takes a while; the export polls Cancel between literals."""
+    analysis = _analysis()
+    assert analysis.strings.strings
+    with pytest.raises(AnalysisCancelled):
+        export(analysis, cancelled=lambda: True)
+    assert export(analysis, cancelled=lambda: False) == export(analysis)
+    blob = b"".join(v2(f"s{i}") for i in range(300))
+    many = analyze(MemoryImage([Region(0, blob)]), (), RecoverOptions(symbols=False, rtti=False))
+    polls = []
+    assert len(export(many, cancelled=lambda: polls.append(1) and False)["strings"]["items"]) == 300
+    assert len(polls) == 5                                   # literals 0, 64, 128, 192 and 256
+
+
 def test_metadata_summary_is_simple():
     summary = metadata_summary(_analysis())
+    assert summary["format"] == METADATA_FORMAT == "nim-recover-state" and summary["version"] == METADATA_VERSION == 1
     assert summary["is_nim"] and summary["nim_version"] == "2.0.16" and summary["strings"] == 3
     assert summary["string_kind"] == KIND_V2 and summary["type_chains"] == 1
     for value in summary.values():
@@ -116,12 +134,52 @@ def test_metadata_summary_is_simple():
     assert metadata_summary(_analysis(strings=False))["strings"] == 0
 
 
+def test_read_state_reads_the_current_layout_unchanged():
+    summary = metadata_summary(_analysis())
+    assert read_state(summary) == summary
+    assert read_state(json.loads(json.dumps(summary))) == summary         # as the metadata store returns it
+
+
+def test_read_state_carries_the_unversioned_summary_of_version_1_0_0_over():
+    summary = metadata_summary(_analysis())
+    legacy = {key: value for key, value in summary.items() if key not in ("format", "version")}
+    state = read_state(legacy)
+    assert state == summary                                                # read as version 0, then upgraded
+    assert read_state({}) == dict(read_state({"is_nim": "yes", "score": True, "decoded": ["x", 3, "x"]}),
+                                  decoded=[])
+    assert read_state({"decoded": ["b", "a", 1]})["decoded"] == ["a", "b"]
+
+
+def test_read_state_keeps_the_version_of_a_later_layout():
+    later = dict(metadata_summary(_analysis()), version=METADATA_VERSION + 5, extra={"new": 1})
+    state = read_state(later)
+    assert state["version"] == METADATA_VERSION + 5 and "extra" not in state and state["is_nim"] is True
+
+
+@pytest.mark.parametrize("value", [
+    None, 7, 2.5, True, ["x"], "corrupt", '{"is_nim": true}', b"\xff\xfe",
+    {"format": "something else", "version": 1}, {"format": METADATA_FORMAT}, {"version": 1},
+    {"format": METADATA_FORMAT, "version": "1"}, {"format": METADATA_FORMAT, "version": -1},
+    {"format": METADATA_FORMAT, "version": True},
+])
+def test_read_state_rejects_what_this_plugin_did_not_write(value):
+    assert read_state(value) is None
+
+
+def test_read_state_field_types():
+    state = read_state({"format": METADATA_FORMAT, "version": 1, "score": float("nan"), "symbols": -3,
+                        "modules": 2.5, "nim_version": 7, "is_nim": 1})
+    assert state["score"] == 0.0 and state["symbols"] == 0 and state["modules"] == 0
+    assert state["nim_version"] == "" and state["is_nim"] is False
+    assert read_state({"format": METADATA_FORMAT, "version": 1, "score": 12})["score"] == 12.0
+
+
 def test_source_paths_are_code_spans_without_escapes():
     """Backslash escapes show literally inside a Markdown code span, so paths are not escaped there."""
-    windows = rb"C:\Users\a_b\app.nim"
-    blob = (RUNTIME + b"/home/u/my_proj/src/repr_v2.nim\0" + windows + b"\0").ljust(256, b"\0")
+    windows = rb"C:\work\a_b\app.nim"
+    blob = (RUNTIME + b"/srv/my_proj/src/repr_v2.nim\0" + windows + b"\0").ljust(256, b"\0")
     md = markdown_report(analyze(MemoryImage([Region(0x8000, blob)])), "sample")
-    assert "- `/home/u/my_proj/src/repr_v2.nim`" in md and "- `" + windows.decode() + "`" in md
+    assert "- `/srv/my_proj/src/repr_v2.nim`" in md and "- `" + windows.decode() + "`" in md
     assert r"my\_proj" not in md and r"a\_b" not in md and "\\\\" not in md
 
 

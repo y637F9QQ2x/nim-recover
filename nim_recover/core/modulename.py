@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import ParseError
 from .known import STDLIB_BY_NAME, STDLIB_MODULES
@@ -312,13 +313,13 @@ class StyleVotes:
 
 # --------------------------------------------------------------------------- init procedure names
 
-_ESCAPES = {"s": "/", "h": "#", "c": ":", "@": "@", "d": ".."}
-_PREFIXES = {"m": "@m", "p": "@p", "n": "@n"}
-_CHAR_OF = {word: char for char, word in SPECIAL_WORDS}
-_WORDS_BY_INITIAL: Dict[str, Tuple[str, ...]] = {
+_ESCAPES = MappingProxyType({"s": "/", "h": "#", "c": ":", "@": "@", "d": ".."})
+_PREFIXES = MappingProxyType({"m": "@m", "p": "@p", "n": "@n"})
+_CHAR_OF = MappingProxyType({word: char for char, word in SPECIAL_WORDS})
+_WORDS_BY_INITIAL: Mapping[str, Tuple[str, ...]] = MappingProxyType({
     initial: tuple(sorted((w for w in _CHAR_OF if w[0] == initial), key=len, reverse=True))
     for initial in {w[0] for w in _CHAR_OF}
-}
+})
 _HEXDIGITS = "0123456789ABCDEF"
 _BEAM = 96
 #: An unescaped "@" in a valid path always starts an escape, mostly the "@s" separator: a small bonus, so

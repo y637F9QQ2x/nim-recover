@@ -79,6 +79,9 @@ def test_metadata_values(manifest):
     assert "## Features" in long and "## Usage" in long and "Plugins > Nim Recover" in long
     assert "Settings > Nim Recover" in long and len(long) < 4000
     assert "nimfilt" in long and "first" not in long.lower()   # prior art is credited, no "first" claim
+    # Demangle Name... and Remove Nim Components run in the command callback, not as background tasks
+    assert "Commands run in the background with Cancel" not in long
+    assert "all except Demangle Name... and Remove Nim Components" in long
     assert manifest["minimumbinaryninjaversion"] == 10601
     assert manifest["author"] == "Kazuma Matsumoto" and len(manifest["author"]) <= 128
 
@@ -94,7 +97,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     from nim_recover import __version__
 
     assert __version__ == version
@@ -117,8 +120,10 @@ def test_repository_files_exist():
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
     assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= set(gitignore)
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.splitlines()[0] == "# Nim Recover is a Binary Ninja plugin, not an installable Python distribution."
     assert 'testpaths = ["tests"]' in pyproject and 'addopts = "--import-mode=importlib -q"' in pyproject
     assert 'source = ["nim_recover/core"]' in pyproject and "fail_under = 90" in pyproject
+    assert 'include = ["nim_recover/core/*"]' in pyproject and "branch = true" in pyproject
     assert (ROOT / "nim_recover" / "__init__.py").is_file()
     assert (ROOT / "nim_recover" / "core" / "__init__.py").is_file()
 
@@ -133,3 +138,63 @@ def test_no_ai_attribution_or_bylines():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "Kazuma Matsumoto" not in readme   # the name belongs in LICENSE and the author metadata only
     assert "nimfilt" in readme and "BSD" in readme
+
+
+def test_readme_documents_commands_settings_and_prior_art():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    from nim_recover import plugin
+
+    for name, _description, _action in plugin.COMMANDS:
+        assert f"Plugins > Nim Recover > {name}" in readme, name
+    for key, properties in plugin.SETTINGS:
+        assert f"`nim_recover.{key}`" in readme and properties["title"] in readme, key
+    for credit in ("nimfilt", "Nim-IDA-FLIRT-Generator", "nimrod", "not affiliated with or endorsed by"):
+        assert credit in readme, credit
+    assert "all except Demangle Name... and Remove Nim Components" in readme
+    assert "debug information are kept" not in readme   # debug-info names are auto symbols: they are replaced
+    assert "| `BN_PYTHON_API` |" in readme and "| `NIM_RECOVER_PERF` |" in readme
+    assert 'bv.query_metadata("nim_recover.state")' in readme
+
+
+#: Claims of superiority that the README and the long description must not make.
+BOASTS = re.compile(r"\b(?:the first|the only|best|better than|faster|superior|state[- ]of[- ]the[- ]art)\b", re.I)
+
+
+def test_prior_art_is_credited_humbly(manifest):
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    prior = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    for text in ("nimfilt", "ESET", "BSD-2-Clause", "Nim-IDA-FLIRT-Generator", "Cisco Talos", "nimrod",
+                 "ATRAPS LLC", "Apache-2.0", "MIT license", "No code from these projects is used",
+                 "not affiliated with or endorsed by", "thanks"):
+        assert text in prior, text
+    for text in (readme, manifest["longdescription"]):
+        assert not BOASTS.search(text), BOASTS.search(text)
+    assert "no nimfilt code is used" in manifest["longdescription"]
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+
+
+def test_no_machine_paths_in_shipped_files():
+    """No file of the repository names a home directory or a path of the development machine."""
+    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "\\\\Users", "C:" + "/Tools",
+                                    "C:" + "\\Tools", "/" + "home/", "/" + "Users/", "$" + "HOME", "~" + "/",
+                                    "nim" + "fix/")]
+    skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov"}
+    checked = 0
+    for path in sorted(ROOT.rglob("*")):
+        if not path.is_file() or skipped & set(path.relative_to(ROOT).parts) or path.suffix in (".gz", ".pyc") \
+                or path.name == ".coverage":
+            continue
+        text = path.read_bytes().decode("utf-8", "replace").lower()
+        assert not [p for p in patterns if p in text], path
+        checked += 1
+    assert checked >= 40
+
+
+def test_workflows():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
+    for version in ("3.10", "3.11", "3.12", "3.13"):
+        assert f'"{version}"' in ci, version
+    assert "ubuntu-latest, windows-latest, macos-latest" in ci and "fail-fast: false" in ci
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release

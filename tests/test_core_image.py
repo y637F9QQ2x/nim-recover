@@ -1,9 +1,12 @@
 """MemoryImage: regions, code ranges and bounds-checked reads."""
 
+import struct
+import tracemalloc
+
 import pytest
 
 from nim_recover.core.errors import ParseError
-from nim_recover.core.image import MemoryImage, Region
+from nim_recover.core.image import _HOST_BIG_ENDIAN, MemoryImage, Region
 
 
 def test_regions_are_sorted_and_trimmed():
@@ -59,6 +62,53 @@ def test_words_in_either_byte_order_index_and_iterate_alike(ptrsize, big):
     expected = [image.word(0x2001 + head + i * ptrsize) for i in range((len(data) - head) // ptrsize)]
     assert len(words) == len(expected) >= 7
     assert list(words) == expected and [words[i] for i in range(len(words))] == expected
+
+
+def _unpacked(image, region):
+    """Every aligned word as one tuple: how words() read a region in the other byte order before."""
+    p = image.ptrsize
+    head = -region.start % p
+    usable = (len(region.data) - head) // p * p
+    code = (">" if image.big_endian else "<") + str(usable // p) + ("Q" if p == 8 else "I")
+    return struct.unpack(code, region.data[head:head + usable])
+
+
+@pytest.mark.parametrize("ptrsize, big", [(8, False), (4, False), (8, True), (4, True)])
+def test_words_equal_the_unpacked_tuple(ptrsize, big):
+    data = bytes((i * 37 + 11) % 256 for i in range(5000))
+    image = MemoryImage.from_bytes(data, 0x3003, ptrsize=ptrsize, big_endian=big)
+    region = image.regions[0]
+    words = image.words(region)
+    expected = _unpacked(image, region)
+    assert list(words) == list(expected) and len(words) == len(expected)
+    assert words[0] == expected[0] and words[-1] == expected[-1] and words[len(words) // 2] == expected[len(words) // 2]
+    with pytest.raises(IndexError):
+        words[len(words)]
+    with pytest.raises(IndexError):
+        words[-len(words) - 1]
+
+
+def test_swapped_words_are_a_sequence():
+    """In the other byte order the words are unpacked on demand (iterated in slices of about 1 MiB)."""
+    image = MemoryImage.from_bytes(bytes(range(64)), 0, ptrsize=8, big_endian=not _HOST_BIG_ENDIAN)
+    words = image.words(image.regions[0])
+    expected = _unpacked(image, image.regions[0])
+    assert tuple(words[1:7:2]) == expected[1:7:2] and words[::-1] == expected[::-1]
+    assert expected[3] in words and words.index(expected[3]) == 3 and list(reversed(words)) == list(expected[::-1])
+    with pytest.raises(TypeError):
+        words["1"]
+
+
+def test_iterating_a_large_swapped_region_takes_little_memory():
+    image = MemoryImage.from_bytes(bytes(16 << 20), 0, ptrsize=8, big_endian=not _HOST_BIG_ENDIAN)
+    words = image.words(image.regions[0])
+    tracemalloc.start()
+    try:
+        count = sum(1 for _value in words)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert count == 2 << 20 and peak < 8 * 1024 * 1024
 
 
 def test_cstring():

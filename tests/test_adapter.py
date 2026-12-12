@@ -1,5 +1,7 @@
 """bn_adapter.py against the fake API, with views built from the real-build fixtures."""
 
+import json
+
 import binaryninja as bn
 import pytest
 
@@ -47,6 +49,37 @@ def test_image_from_view_without_sections_or_segments():
     bare = bn.BinaryView(b"abc", start=0x10, segments=[])
     image = adapter.image_from_view(bare)
     assert [(r.start, r.data) for r in image.regions] == [(0x10, b"abc")]
+
+
+def test_zero_fill_memory_is_not_read():
+    """Only the bytes a segment takes from the file are read (a section can be declared larger than that)."""
+    data = bytes(range(256)) * 2
+    segment = bn.Segment(0x4000, 0x200, bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable,
+                         data_length=0x40)
+    bv = bn.BinaryView(data, start=0x4000, segments=[segment],
+                       sections=[bn.Section(".data", 0x4000, 0x200, bn.SectionSemantics.ReadWriteDataSectionSemantics)])
+    image = adapter.image_from_view(bv)
+    assert [(r.start, r.data, r.name) for r in image.regions] == [(0x4000, data[:0x40], ".data")]
+    assert any(level == "debug" and "0x1c0 bytes of zero-fill" in t for level, t, _g in bn.LOG)
+
+
+@pytest.mark.parametrize("name", ["__bss", "__common", "__thread_bss", ".bss", ".tbss", ".sbss"])
+def test_zero_fill_sections_are_skipped(name):
+    bv = bn.BinaryView(b"\x01" * 0x100, start=0x4000,
+                       segments=[bn.Segment(0x4000, 0x100, bn.SegmentFlag.SegmentReadable)],
+                       sections=[bn.Section("__data", 0x4000, 0x80, bn.SectionSemantics.ReadWriteDataSectionSemantics),
+                                 bn.Section(name, 0x4080, 0x80, bn.SectionSemantics.ReadWriteDataSectionSemantics)])
+    assert [r.name for r in adapter.image_from_view(bv).regions] == ["__data"]
+
+
+@pytest.mark.parametrize("name", nf.names())
+def test_fixture_views_give_the_same_images_with_and_without_backing_information(name, monkeypatch):
+    with_backing = adapter.image_from_view(nf.view(name))
+    monkeypatch.delattr(bn.Segment, "data_length")             # an API that does not say what the file backs
+    without = adapter.image_from_view(nf.view(name))
+    assert [(r.start, r.data, r.name, r.writable) for r in with_backing.regions] == \
+        [(r.start, r.data, r.name, r.writable) for r in without.regions]
+    assert with_backing.code_ranges == without.code_ranges
 
 
 def test_image_size_cap_logs():
@@ -123,7 +156,10 @@ def test_apply_renames_strings_types_and_components():
     assert str(bv.get_data_var_at(ref.address).type) == "struct NimStringV2"
     assert bv.get_symbol_at(ref.address).full_name.startswith("nimstrv2_")
     assert {"TGenericSeq", "NimStrPayload", "NimStringV2", "TNimType", "TNimNode"} <= {str(k) for k in bv.user_types}
-    assert bv.query_metadata("nim_recover")["is_nim"] is True
+    state = bv.query_metadata("nim_recover.state")
+    assert state["is_nim"] is True and state["format"] == "nim-recover-state" and state["version"] == 1
+    with pytest.raises(KeyError):
+        bv.query_metadata("nim_recover")             # the unversioned key of earlier versions is not written
     root = bv.get_component_by_path("/Nim")
     assert {c.name for c in root.components} == {"Project", "Nimble packages", "Standard library", "Runtime"}
     main = bv.get_component_by_path("/Nim/Project/main")
@@ -309,6 +345,81 @@ def test_metadata_failure_is_only_debug_logged(monkeypatch):
     monkeypatch.setattr(bn.BinaryView, "store_metadata", refuse)
     adapter.apply_analysis(bv, analysis, adapter.ApplyOptions(components=False))
     assert any(level == "debug" and "could not store metadata" in t for level, t, _g in bn.LOG)
+
+
+# --------------------------------------------------------------------------- stored state
+
+
+def test_state_of_a_run_is_loaded():
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    assert adapter.load_state(bv) is None and not adapter.view_state_found(bv)
+    adapter.apply_analysis(bv, _analyze(bv), adapter.ApplyOptions(components=False))
+    state = adapter.load_state(bv)
+    assert state == bv.query_metadata(adapter.METADATA_KEY) and state["version"] == 1 and state["is_nim"] is True
+    assert adapter.view_state_found(bv)
+
+
+def test_state_of_version_1_0_0_is_carried_over():
+    """A database saved by version 1.0.0 (unversioned summary under "nim_recover") keeps its state."""
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    legacy = {"is_nim": True, "score": 88.0, "nim_version": "", "version_range": ">= 2.4", "memory": "ARC/ORC",
+              "backend": "C", "symbols": 314, "modules": 17, "strings": 32, "string_kind": "v2", "type_chains": 0,
+              "type_infos": 0, "decoded": ["rtti", "strings", "symbols"]}
+    bv.store_metadata(adapter.LEGACY_METADATA_KEY, legacy)
+    state = adapter.load_state(bv)
+    assert state == dict(legacy, format="nim-recover-state", version=1)
+    assert adapter.view_state_found(bv)
+    with pytest.raises(KeyError):
+        bv.query_metadata(adapter.METADATA_KEY)              # reading changes nothing in the database
+    adapter.apply_analysis(bv, _analyze(bv), adapter.ApplyOptions(components=False))
+    assert bv.query_metadata(adapter.METADATA_KEY)["version"] == 1   # the next run stores the current layout
+    assert adapter.load_state(bv) == bv.query_metadata(adapter.METADATA_KEY)
+
+
+@pytest.mark.parametrize("value", ["corrupt", 7, ["x"], {"format": "other", "version": 1}])
+def test_unreadable_state_is_tolerated(value):
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    bv.store_metadata(adapter.METADATA_KEY, value)
+    assert adapter.load_state(bv) is None and adapter.view_state_found(bv)
+    bv.store_metadata(adapter.LEGACY_METADATA_KEY, {"is_nim": True})
+    assert adapter.load_state(bv)["is_nim"] is True          # the readable summary of version 1.0.0 is used
+
+
+def test_state_stored_as_json_text_is_read():
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    summary = {"format": "nim-recover-state", "version": 1, "is_nim": True, "nim_version": "2.4.2"}
+    bv.store_metadata(adapter.METADATA_KEY, json.dumps(summary))
+    assert adapter.load_state(bv)["nim_version"] == "2.4.2"
+    bv._metadata[adapter.METADATA_KEY] = json.dumps(summary).encode()   # raw data metadata (the fake's JSON
+    assert adapter.load_state(bv)["is_nim"] is True                      # round trip has no bytes)
+
+
+@pytest.mark.parametrize("text", ["corrupt", "[1, 2]", "[" * 100_000, "x" * (2 << 20), b"\xff\xfe"])
+def test_state_text_that_is_not_a_summary_is_ignored(text):
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    bv._metadata[adapter.METADATA_KEY] = text
+    assert adapter.load_state(bv) is None and adapter.view_state_found(bv)
+
+
+def test_state_of_a_later_version_is_read_for_the_known_fields():
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    bv.store_metadata(adapter.METADATA_KEY, {"format": "nim-recover-state", "version": 9, "is_nim": True, "new": 1})
+    state = adapter.load_state(bv)
+    assert state["version"] == 9 and state["is_nim"] is True and "new" not in state
+
+
+def test_state_query_failures_are_contained(monkeypatch):
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+
+    def broken(self, key):
+        raise RuntimeError("no metadata API")
+
+    monkeypatch.setattr(bn.BinaryView, "query_metadata", broken)
+    assert adapter.load_state(bv) is None and not adapter.view_state_found(bv)
+    monkeypatch.setattr(adapter, "read_state", lambda value: 1 / 0)
+    monkeypatch.setattr(bn.BinaryView, "query_metadata", lambda self, key: {"is_nim": True})
+    assert adapter.load_state(bv) is None
+    assert any(level == "debug" and "ignored the stored state" in t for level, t, _g in bn.LOG)
 
 
 def test_components_need_the_api(monkeypatch):

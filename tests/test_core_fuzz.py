@@ -161,9 +161,10 @@ def _flag_word(rng, ptrsize, big):
     return (length | strlit_flag(ptrsize)).to_bytes(ptrsize, "big" if big else "little")
 
 
-def test_string_scan_on_random_images():
-    rng = random.Random(9)
-    for _ in range(ITERATIONS):
+def random_string_images(seed=9, count=ITERATIONS):
+    """``(image, kind, min_length)``: random bytes with literal header words spliced in, from a fixed seed."""
+    rng = random.Random(seed)
+    for _ in range(count):
         ptrsize = rng.choice([4, 8])
         big = rng.random() < 0.2
         blob = bytearray(rng.randrange(256) for _ in range(rng.randint(0, 200)))
@@ -172,11 +173,46 @@ def test_string_scan_on_random_images():
             blob[pos:pos] = _flag_word(rng, ptrsize, big) + bytes(rng.randrange(256) for _ in range(rng.randint(0, 8)))
         base = rng.choice([0, 0x1000, 0x1003])
         image = MemoryImage([Region(base, bytes(blob))], ptrsize=ptrsize, big_endian=big)
-        scan = scan_strings(image, kind=rng.choice([None, "v1", "v2"]), min_length=rng.choice([0, 1]))
-        for item in scan.strings:
-            assert item.length == len(item.value)
-            assert image.read(item.data_address + item.length, 1) == b"\0"
-            assert (item.address % ptrsize) == 0
+        yield image, rng.choice([None, "v1", "v2"]), rng.choice([0, 1])
+
+
+def _check_scan(image, scan):
+    previous_end = None
+    for item in scan.strings:
+        assert item.length == len(item.value)
+        assert image.read(item.data_address + item.length, 1) == b"\0"
+        assert (item.address % image.ptrsize) == 0
+        assert previous_end is None or item.address >= previous_end   # the literals never overlap
+        previous_end = item.end
+
+
+def test_string_scan_on_random_images():
+    for image, kind, min_length in random_string_images():
+        scan = scan_strings(image, kind=kind, min_length=min_length)
+        _check_scan(image, scan)
+
+
+def test_string_scan_with_inflated_length_fields():
+    """Header words whose length claims (nearly) the rest of the region, the shape of a crafted section."""
+    rng = random.Random(13)
+    for _ in range(ITERATIONS):
+        ptrsize = rng.choice([4, 8])
+        big = rng.random() < 0.2
+        order = "big" if big else "little"
+        size = rng.randrange(8, 400) // ptrsize * ptrsize
+        blob = bytearray(rng.choice([b"\0", b"a", bytes([rng.randrange(256)])]) * size)
+        for _ in range(rng.randint(1, 12)):
+            at = rng.randrange(size // ptrsize) * ptrsize
+            room = size - at - ptrsize - 1                # the length whose NUL is the region's last byte
+            length = max(0, rng.choice([room, room, room - rng.randrange(0, 16), size, size * 4, 1 << 20]))
+            word = (length | strlit_flag(ptrsize)) & ((1 << 8 * ptrsize) - 1)
+            blob[at:at + ptrsize] = word.to_bytes(ptrsize, order)
+        if rng.random() < 0.7:
+            blob[-1] = 0
+        image = MemoryImage([Region(rng.choice([0, 0x1000]), bytes(blob))], ptrsize=ptrsize, big_endian=big)
+        scan = scan_strings(image, kind=rng.choice([None, "v1", "v2"]), min_length=rng.choice([0, 1]),
+                            max_strings=rng.choice([1, 3, 1000]))
+        _check_scan(image, scan)
 
 
 def test_type_information_on_random_images():

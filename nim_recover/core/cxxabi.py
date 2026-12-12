@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import List, Optional, Tuple
 
 from .errors import LimitError, ParseError
@@ -38,18 +39,20 @@ MAX_DEPTH = 64
 MAX_OUTPUT = 32768
 MAX_PRODUCED = 1 << 20
 
-_BUILTINS = {
+_BUILTINS = MappingProxyType({
     "v": "void", "w": "wchar_t", "b": "bool", "c": "char", "a": "signed char", "h": "unsigned char", "s": "short",
     "t": "unsigned short", "i": "int", "j": "unsigned int", "l": "long", "m": "unsigned long", "x": "long long",
     "y": "unsigned long long", "n": "__int128", "o": "unsigned __int128", "f": "float", "d": "double",
     "e": "long double", "g": "__float128", "z": "...",
-}
-_D_BUILTINS = {"d": "decimal64", "e": "decimal128", "f": "decimal32", "h": "half", "i": "char32_t", "s": "char16_t",
-               "u": "char8_t", "a": "auto", "c": "decltype(auto)", "n": "decltype(nullptr)"}
-_STD_ABBREVIATIONS = {"t": "std", "a": "std::allocator", "b": "std::basic_string", "s": "std::string",
-                      "i": "std::istream", "o": "std::ostream", "d": "std::iostream"}
-#: Vendor and compiler clone suffixes (``.cold``, ``.isra.0``, ``.constprop.1``, ``.part.2``, ...).
-_SUFFIX_RE = re.compile(r"(\.[A-Za-z_][A-Za-z0-9_]*(?:\.\d+)*|\.\d+)+$")
+})
+_D_BUILTINS = MappingProxyType({"d": "decimal64", "e": "decimal128", "f": "decimal32", "h": "half", "i": "char32_t",
+                                "s": "char16_t", "u": "char8_t", "a": "auto", "c": "decltype(auto)",
+                                "n": "decltype(nullptr)"})
+_STD_ABBREVIATIONS = MappingProxyType({"t": "std", "a": "std::allocator", "b": "std::basic_string", "s": "std::string",
+                                       "i": "std::istream", "o": "std::ostream", "d": "std::iostream"})
+#: One dot-separated piece of a vendor or compiler clone suffix (``.cold``, ``.isra.0``, ``.constprop.1``,
+#: ``.part.2``, ...): an identifier or a number.
+_SUFFIX_PIECE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+")
 
 
 def _digit(char: str) -> bool:
@@ -79,11 +82,21 @@ class CppName:
 
 
 def split_vendor_suffix(symbol: str) -> Tuple[str, str]:
-    """``(symbol without suffix, suffix)`` for compiler clone suffixes such as ``.cold`` or ``.isra.0``."""
-    match = _SUFFIX_RE.search(symbol)
-    if match is None or match.start() == 0:
+    """``(symbol without suffix, suffix)`` for compiler clone suffixes such as ``.cold`` or ``.isra.0``.
+
+    The suffix is the longest run of ``.identifier`` and ``.number`` pieces
+    at the end of ``symbol``, found with one right-to-left pass over the
+    pieces (a regular expression for it backtracks exponentially on a
+    crafted symbol such as ``f.a.1.a.1...!``).
+    """
+    start = len(symbol)
+    for piece in reversed(symbol.split(".")[1:]):
+        if not _SUFFIX_PIECE.fullmatch(piece):
+            break
+        start -= len(piece) + 1
+    if start in (0, len(symbol)):
         return symbol, ""
-    return symbol[:match.start()], symbol[match.start():]
+    return symbol[:start], symbol[start:]
 
 
 class _Parser:

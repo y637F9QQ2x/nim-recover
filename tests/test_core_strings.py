@@ -132,6 +132,21 @@ def test_limits_and_cancellation():
         scan_strings(_image(payload, extra=[Region(0x100000, consts)]), cancelled=lambda: True)
 
 
+def test_cancel_while_resolving_overlaps_and_reading_literals():
+    blob = b"".join(v2(f"t{i:05d}") for i in range(10000))
+    with pytest.raises(AnalysisCancelled):          # at literal 4096 of the overlap resolution
+        scan_strings(_image(blob), cancelled=lambda: True)
+    calls = []
+
+    def from_the_third_poll():
+        calls.append(1)
+        return len(calls) >= 3
+
+    with pytest.raises(AnalysisCancelled):          # polls 1 and 2 resolve the overlaps, poll 3 reads the literals
+        scan_strings(_image(blob), cancelled=from_the_third_poll)
+    assert len(calls) == 3
+
+
 def test_empty_image():
     scan = scan_strings(MemoryImage())
     assert scan.kind == "" and scan.strings == () and scan.candidates == 0
@@ -165,6 +180,16 @@ def test_a_binary_match_does_not_hide_the_text_literals_it_covers():
     payload = v2(bytes(range(1, 9)) + _word(3 | strlit_flag(8), 8, False) + b"\x01\x02\x03\0" + b"\x05" * 8)
     scan = scan_strings(_image(payload))
     assert [item.address for item in scan.strings] == [0x1000]
+
+
+@pytest.mark.parametrize("big", [False, True])
+def test_32_bit_literals_are_at_most_16_mib_minus_one(big):
+    """A 32-bit header word is found by its top byte 0x40, which leaves 24 bits for the length."""
+    longest = (1 << 24) - 1
+    scan = scan_strings(_image(v2(b"a" * longest, 4, big), ptrsize=4, big=big))
+    assert [item.length for item in scan.strings] == [longest]
+    scan = scan_strings(_image(v2(b"a" * (longest + 1), 4, big), ptrsize=4, big=big))
+    assert scan.strings == () and scan.candidates == 0
 
 
 @pytest.mark.parametrize("value, text", [

@@ -9,26 +9,40 @@ the slow cases run with a bound wide enough to catch only an algorithmic
 regression.
 """
 
+import os
 import random
 import re
+import struct
 import threading
 import time
 import tracemalloc
+from dataclasses import dataclass
 
 import pytest
 
-from nim_recover.core import rtti
-from nim_recover.core.cxxabi import MAX_OUTPUT, demangle_itanium
+import nimfixtures as nf
+from nim_recover.core import image as image_module
+from nim_recover.core import rtti, strings
+from nim_recover.core.cxxabi import MAX_OUTPUT, demangle_itanium, split_vendor_suffix
 from nim_recover.core.demangle import demangle
-from nim_recover.core.errors import LimitError, ParseError
-from nim_recover.core.image import MemoryImage, Region
+from nim_recover.core.detect import find_markers
+from nim_recover.core.errors import AnalysisCancelled, LimitError, ParseError
+from nim_recover.core.image import MemoryImage, Region, find_bytes
 from nim_recover.core.recover import SymbolInput, analyze
+from nim_recover.core.rtti import TypeRef
 from nim_recover.core.sources import find_source_paths, path_spans
-from nim_recover.core.strings import describe_value
+from nim_recover.core.strings import (KIND_V1, KIND_V2, MAX_LITERAL, MAX_STRINGS, NimString, NimStringRef, StringScan,
+                                      describe_value, is_text, scan_strings, strlit_flag)
+from test_core_fuzz import random_string_images
 
 #: The expressions the linear scanners replaced: the oracle for the rewrites.
 OLD_PATH = re.compile(rb"[\x20-\x7e\x80-\xff]{3,1024}?\.nim(?=[\x00(:])")
 OLD_CSTRING = re.compile(rb"[\x21-\x7e\x80-\xff]{3,}\x00")
+#: The clone-suffix expression of split_vendor_suffix, which backtracks exponentially ("f.a.1.a.1...!").
+OLD_SUFFIX = re.compile(r"(\.[A-Za-z_][A-Za-z0-9_]*(?:\.\d+)*|\.\d+)+$")
+#: The qualified type name expression, which backtracks quadratically when the text holds a "|".
+OLD_QUALIFIED = re.compile(r"^(?P<package>[A-Za-z0-9_\x80-\U0010ffff.-]+?)\.(?P<module>[A-Za-z\x80-\U0010ffff]"
+                           r"[A-Za-z0-9_\x80-\U0010ffff]*)\.(?P<name>[^|\x00]+)$")
 PIECES = [b".nim", b".nim\x00", b".nim(", b".nim:", b"\x00", b"(", b":", b" ", b"/", b"a", b"ab", b"abc", b"\x1f",
           b"\x7f", "字".encode(), b"\xff", b"x" * 300, b"y" * 1100, b"..", b"lib/", b"|", b"@", b"\n", b"\t"]
 
@@ -227,12 +241,20 @@ def test_path_spans_examples_match_the_original_expression(blob):
     assert list(path_spans(blob)) == [m.span() for m in OLD_PATH.finditer(blob)]
 
 
-def test_path_spans_match_the_original_expression():
+@pytest.mark.parametrize("window", [None, 1, 2, 3, 7])
+def test_path_spans_match_the_original_expression(window, monkeypatch):
+    """Also with tiny search windows, so that ".nim" and the paths cross and span several of them."""
+    if window is not None:
+        monkeypatch.setattr(image_module, "FIND_WINDOW", window)
     for blob in _random_blobs(21, 1000):
         assert list(path_spans(blob)) == [m.span() for m in OLD_PATH.finditer(blob)], blob
 
 
-def test_type_name_strings_match_the_original_expression():
+@pytest.mark.parametrize("window", [None, 1, 2, 3, 7])
+def test_type_name_strings_match_the_original_expression(window, monkeypatch):
+    """Also with tiny scan windows, so that the printable runs cross and span several of them."""
+    if window is not None:
+        monkeypatch.setattr(rtti, "_SCAN_WINDOW", window)
     for blob in _random_blobs(22, 1500):
         expected = []
         for match in OLD_CSTRING.finditer(blob):
@@ -269,7 +291,11 @@ def _describe_bytewise(value, limit=0):
     return "".join(out)
 
 
-def test_describe_value_matches_the_bytewise_reading():
+@pytest.mark.parametrize("window", [None, 5])
+def test_describe_value_matches_the_bytewise_reading(window, monkeypatch):
+    """Also with a window of 5, so that the window cuts land inside multi-byte sequences."""
+    if window is not None:
+        monkeypatch.setattr(strings, "_DESCRIBE_WINDOW", window)
     rng = random.Random(23)
     pieces = [bytes([b]) for b in range(256)] + [
         "字é😀".encode(), "é".encode()[:1], "😀".encode()[:3], b"\xed\xa0\x80", b"\xc0\x80", b"\xf4\x90\x80\x80",
@@ -300,3 +326,332 @@ def test_long_printable_runs_are_scanned_in_linear_time():
     assert [c.text for c in chains] == ["|unknown.main.Dog:ObjectType|RootObj|"]
     assert [p.path for p in paths] == ["/x/main.nim"] and len(analysis.sources) == 1
     assert elapsed < 30   # catches only an algorithmic regression: the scans take milliseconds
+
+
+def test_find_bytes_matches_bytes_find():
+    rng = random.Random(26)
+    alphabet = b"ab.nim\x00\x40"
+    for _ in range(5000):
+        blob = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+        if blob and rng.random() < 0.5:
+            at = rng.randrange(len(blob))
+            needle = blob[at:at + rng.randint(1, 5)]                 # one that occurs
+        else:
+            needle = rng.choice([b"", b"a", b"ab", b".nim", b"\x00\x00\x00\x40", b"\x40", b"aaa", b"zz"])
+        start = rng.randint(-3, len(blob) + 2)
+        window = rng.choice((1, 2, 5))
+        assert find_bytes(blob, needle, start, window) == blob.find(needle, start), (blob, needle, start, window)
+    assert find_bytes(b"x" * 3000, b"xy") == -1 and find_bytes(b"x" * 3000 + b"y", b"xy") == 2999
+    with pytest.raises(ValueError):
+        find_bytes(b"abc", b"b", 0, 0)
+
+
+@pytest.mark.skipif(os.environ.get("NIM_RECOVER_PERF") != "1",
+                    reason="wall-clock benchmark: set NIM_RECOVER_PERF=1 to run it")
+def test_whole_region_scans_do_not_hold_the_interpreter():
+    """A ticker thread must keep running while a 64 MiB zero-filled region is scanned."""
+    image = MemoryImage([Region(0x100000, bytes(64 << 20))])
+    ticks = [time.perf_counter()]
+    done = threading.Event()
+
+    def ticker():
+        while not done.is_set():
+            ticks.append(time.perf_counter())
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=ticker, daemon=True)
+    thread.start()
+    try:
+        assert rtti.find_type_chains(image) == [] and find_markers(image) == []
+    finally:
+        done.set()
+        thread.join()
+    ticks.append(time.perf_counter())
+    assert max(b - a for a, b in zip(ticks, ticks[1:])) < 0.25
+
+
+# --------------------------------------------------------------------------- clone suffixes
+
+
+def _old_split_vendor_suffix(symbol):
+    match = OLD_SUFFIX.search(symbol)
+    if match is None or match.start() == 0:
+        return symbol, ""
+    return symbol[:match.start()], symbol[match.start():]
+
+
+@pytest.mark.parametrize("symbol", [
+    "f" + ".a.1" * 1000 + "!", "f" + ".a.1" * 1000, "_Z1f" + ".a.1" * 1000 + "!", "f" + ".1" * 2000 + "!",
+    "f" + ".a" * 2000 + "!",
+])
+def test_long_clone_suffixes_are_split_in_linear_time(symbol):
+    """Each ".a.1" doubled the work of the old expression: 40 of them (162 characters) ran for days."""
+    assert _outcome_within(10, split_vendor_suffix, symbol)[0] == "ok"
+    assert _outcome_within(10, demangle, symbol)[0] == "ok"
+    assert _outcome_within(30, analyze, MemoryImage(), [SymbolInput(0x1000, symbol)])[0] == "ok"
+
+
+def test_clone_suffix_split_matches_the_original_expression():
+    rng = random.Random(25)
+    alphabet = ".a1_!Z١é"
+    for _ in range(20000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 14)))
+        assert split_vendor_suffix(text) == _old_split_vendor_suffix(text), text
+
+
+# --------------------------------------------------------------------------- describe_value
+
+
+@pytest.mark.parametrize("byte", [b"\xff", b"\x00"])
+def test_describe_value_is_linear(byte):
+    """Translating with multi-character escapes is superlinear: 1 MiB took 0.8 s, tens of MiB took hours."""
+    value = byte * (8 << 20)
+    status, text = _outcome_within(30, describe_value, value)
+    assert status == "ok", status
+    expected = _describe_bytewise(value[:1 << 16])
+    assert text[:len(expected)] == expected and len(text) == 4 * len(value)
+
+
+# --------------------------------------------------------------------------- string literal scan
+
+
+@dataclass(frozen=True)
+class _OldCandidate:
+    word: int
+    length: int
+    v1: bool
+
+
+def _old_words(image, region):
+    p = image.ptrsize
+    head = (-region.start) % p
+    usable = (len(region.data) - head) // p * p
+    if usable <= 0:
+        return ()
+    code = (">" if image.big_endian else "<") + str(usable // p) + ("Q" if p == 8 else "I")
+    return struct.unpack(code, region.data[head:head + usable])
+
+
+def _old_candidates(image, region, max_length):
+    p = image.ptrsize
+    if p == 8:
+        marker, offset = (b"\x40\x00\x00\x00", 0) if image.big_endian else (b"\x00\x00\x00\x40", 4)
+    else:
+        marker, offset = (b"\x40", 0) if image.big_endian else (b"\x40", 3)
+    flag = strlit_flag(p)
+    data = region.data
+    order = "big" if image.big_endian else "little"
+    found = []
+    pos = data.find(marker, offset)
+    while pos >= 0:
+        start = pos - offset
+        if start >= 0 and (region.start + start) % p == 0 and start + p <= len(data):
+            value = int.from_bytes(data[start:start + p], order)
+            length = value & ~flag
+            if value & flag and length <= max_length:
+                nul = start + p + length
+                if nul < len(data) and data[nul] == 0:
+                    v1 = start >= p and int.from_bytes(data[start - p:start], order) == length
+                    found.append(_OldCandidate(region.start + start, length, v1))
+        pos = data.find(marker, pos + 1)
+    return found
+
+
+def _old_is_text_literal(item):
+    return item.length >= 3 and is_text(item.value)
+
+
+def _old_scan_strings(image, kind=None, max_length=MAX_LITERAL, max_strings=MAX_STRINGS, min_length=1):
+    """scan_strings as it was when it read every candidate before resolving overlaps: the oracle for the rewrite."""
+    candidates = []
+    for region in image.regions:
+        candidates.extend(_old_candidates(image, region, max_length))
+    v1_count = sum(1 for c in candidates if c.v1 and c.length > 0)
+    nonempty = sum(1 for c in candidates if c.length > 0)
+    if kind is None:
+        if not nonempty:
+            kind = ""
+        else:
+            kind = KIND_V1 if v1_count >= 3 and v1_count >= 0.5 * nonempty else KIND_V2
+    p = image.ptrsize
+    items = []
+    for candidate in candidates:
+        if kind == KIND_V1:
+            if not candidate.v1:
+                continue
+            address = candidate.word - p
+        else:
+            address = candidate.word
+        value = image.try_read(candidate.word + p, candidate.length)
+        if value is None:
+            continue
+        items.append(NimString(kind or KIND_V2, address, candidate.length, value, p))
+    kept = []
+    for item in sorted(items, key=lambda s: s.address):
+        if kept and item.address < kept[-1].end:
+            if _old_is_text_literal(kept[-1]) or not _old_is_text_literal(item):
+                continue
+            kept.pop()
+        kept.append(item)
+    refs = {}
+    if kind == KIND_V2:
+        payloads = {s.address: s for s in kept}
+        for region in image.regions:
+            words = _old_words(image, region)
+            base = region.start + (-region.start) % p
+            for index, value in enumerate(words):
+                if value in payloads and index > 0 and words[index - 1] == payloads[value].length:
+                    refs.setdefault(value, []).append(base + (index - 1) * p)
+    result, all_refs, truncated = [], [], False
+    for item in kept:
+        found = tuple(sorted(refs.get(item.address, ())))
+        if item.length < min_length and not found:
+            continue
+        if len(result) >= max_strings:
+            truncated = True
+            break
+        if found:
+            item = NimString(item.kind, item.address, item.length, item.value, item.ptrsize, found)
+            all_refs.extend(NimStringRef(ref, item.length, item.address) for ref in found)
+        result.append(item)
+    return StringScan(kind, tuple(result), tuple(sorted(all_refs, key=lambda r: r.address)), nonempty, v1_count,
+                      truncated)
+
+
+def test_string_scan_matches_the_original_on_random_images():
+    for image, kind, min_length in random_string_images():
+        assert scan_strings(image, kind=kind, min_length=min_length) == \
+            _old_scan_strings(image, kind=kind, min_length=min_length)
+
+
+@pytest.mark.parametrize("name", nf.names())
+def test_string_scan_matches_the_original_on_the_fixtures(name):
+    image = nf.image(name)
+    assert scan_strings(image) == _old_scan_strings(image)
+
+
+def _claiming_headers(size=1 << 20, step=16):
+    """A zero-filled region with a 64-bit literal header every ``step`` bytes, each claiming up to its end."""
+    blob = bytearray(size)
+    for offset in range(0, size - 16, step):
+        length = size - 1 - (offset + 8)              # the NUL is the region's last byte
+        blob[offset:offset + 8] = (length | strlit_flag(8)).to_bytes(8, "little")
+    return bytes(blob)
+
+
+def test_headers_that_claim_a_whole_region_take_bounded_time_and_memory():
+    """Every candidate's characters were read before the overlaps were resolved: 64 KiB took 130 MiB, 1 MiB
+    would have needed about 32 GiB."""
+    image = MemoryImage([Region(0x100000, _claiming_headers())])
+    tracemalloc.start()
+    try:
+        status, value = _outcome_within(30, scan_strings, image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert status != "hung"
+    assert status == "ok" or isinstance(value, (LimitError, ParseError)), value
+    assert peak < 64 * 1024 * 1024
+
+
+def test_a_region_of_empty_literal_headers_is_capped():
+    """Every word 0x4000000000000000 (an empty literal header, or the double 2.0) is a candidate."""
+    image = MemoryImage([Region(0x100000, (1 << 62).to_bytes(8, "little") * (1 << 17))])
+    tracemalloc.start()
+    try:
+        scan = scan_strings(image, max_strings=10)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert scan.truncated and scan.strings == ()
+    assert peak < 32 * 1024 * 1024
+
+
+# --------------------------------------------------------------------------- type names
+
+
+def _old_parse_type_name(text):
+    if not text or len(text) > rtti.MAX_TYPE_NAME or not rtti._PRINTABLE.match(text):
+        raise ParseError("not a type name")
+    match = OLD_QUALIFIED.match(text)
+    if match is not None:
+        return TypeRef(match.group("name"), match.group("module"), match.group("package"))
+    if rtti._HASH.match(text) and any(c.isdigit() for c in text) and any(c.isupper() for c in text):
+        return TypeRef(text, hashed=True)
+    if rtti._TYPE.match(text):
+        return TypeRef(text)
+    raise ParseError("not a type name")
+
+
+def _parse_outcome(parser, text):
+    try:
+        return parser(text)
+    except ParseError:
+        return "ParseError"
+
+
+def test_type_name_parsing_matches_the_original_expression():
+    rng = random.Random(27)
+    alphabet = "a.|-1_:Zé"
+    for _ in range(20000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 16)))
+        assert _parse_outcome(rtti.parse_type_name, text) == _parse_outcome(_old_parse_type_name, text), text
+
+
+def test_type_names_with_a_bar_parse_in_linear_time():
+    """With a "|" the qualified-name expression backtracked quadratically: 38 ms for one 4 KiB name."""
+    text = ("a." * 2047)[:-1] + "|"
+
+    def run():
+        for _ in range(1000):
+            try:
+                rtti.parse_type_name(text)
+            except ParseError:
+                continue
+            raise AssertionError("a name with a bar was parsed")
+
+    status, value = _outcome_within(10, run)
+    assert status == "ok", (status, value)
+
+
+def test_type_info_scan_of_pointers_into_long_names():
+    """262,144 pointers to distinct offsets of 4 KiB "a.a...|" names (tens of minutes before the fix)."""
+    names = ((("a." * 2047)[:-1] + "|").encode() + b"\0") * 64
+    base = 0x100000
+    count = 1 << 18
+    pointers = struct.pack("<%dQ" % count, *range(base, base + count))
+    image = MemoryImage([Region(base, names), Region(0x800000, pointers)])
+    status, value = _outcome_within(60, rtti.find_type_infos, image)
+    assert status == "ok" and value == [], (status, value)
+
+
+def test_type_info_scan_polls_cancel_every_4096_words(monkeypatch):
+    calls = {"names": 0}
+    real = rtti._name_at
+
+    def counting(image, address, cache):
+        calls["names"] += 1
+        return real(image, address, cache)
+
+    monkeypatch.setattr(rtti, "_name_at", counting)
+    base = 0x100000
+    pointers = struct.pack("<%dQ" % (1 << 16), *([base] * (1 << 16)))
+    image = MemoryImage([Region(base, bytes(64)), Region(0x800000, pointers)])
+    with pytest.raises(AnalysisCancelled):
+        rtti.find_type_infos(image, cancelled=lambda: calls["names"] > 0)
+    assert 0 < calls["names"] <= 4096
+
+
+def test_type_info_name_cache_is_bounded():
+    """One memo entry per distinct pointer target grew without bound (1M pointers: tens of MiB)."""
+    base = 0x1000000
+    count = 1 << 20
+    image = MemoryImage([Region(base, bytes(count)),
+                         Region(0x10000000, struct.pack("<%dQ" % count, *range(base, base + count)))])
+    tracemalloc.start()
+    try:
+        found = rtti.find_type_infos(image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert found == [] and peak < 32 * 1024 * 1024

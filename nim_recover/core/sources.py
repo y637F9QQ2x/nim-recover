@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from .errors import AnalysisCancelled, ParseError
-from .image import MemoryImage
+from .image import MemoryImage, find_bytes
 from .modulename import CATEGORY_STDLIB, ModulePath, simplify
 
 __all__ = ["MAX_PATH", "SourcePath", "find_source_paths", "path_spans"]
@@ -59,7 +59,7 @@ def path_spans(data: bytes, max_prefix: int = MAX_PATH) -> Iterator[Tuple[int, i
     """
     size = len(data)
     floor = 0  # the end of the previous span: spans never overlap
-    k = data.find(b".nim")
+    k = find_bytes(data, b".nim")  # windowed: one search over a whole region would hold the GIL to the next hit
     while k >= 0:
         after = k + 4
         if after < size and data[after] in _PATH_END:
@@ -70,9 +70,9 @@ def path_spans(data: bytes, max_prefix: int = MAX_PATH) -> Iterator[Tuple[int, i
             if k - start >= 3:
                 yield start, after
                 floor = after
-                k = data.find(b".nim", after)
+                k = find_bytes(data, b".nim", after)
                 continue
-        k = data.find(b".nim", k + 1)
+        k = find_bytes(data, b".nim", k + 1)
 
 
 def find_source_paths(image: MemoryImage, extra: Iterable[Tuple[int, bytes]] = (), cancelled: Cancelled = None,

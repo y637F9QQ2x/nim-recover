@@ -132,8 +132,8 @@ def test_style_votes():
     # Nim 2.4 writes ".." as "@d"
     ("atpatdatsfoodotnim_", "@p", "../foo.nim"),
     # escapes: drive letter, #head, a literal @, a space, UTF-8
-    ("atmCatcatsUsersatsadminatsdotnimbleatspkgsatswinimminus3dot9dot1atswinimatsleandotnim_", "@m",
-     "C:/Users/admin/.nimble/pkgs/winim-3.9.1/winim/lean.nim"),
+    ("atmCatcatsworkatsbuildatsdotnimbleatspkgsatswinimminus3dot9dot1atswinimatsleandotnim_", "@m",
+     "C:/work/build/.nimble/pkgs/winim-3.9.1/winim/lean.nim"),
     ("atmfoominusathheadatsxdotnim_", "@m", "foo-#head/x.nim"),
     ("atmaatatbatsxdotnim_", "@m", "aatatb/x.nim"),   # a literal "@" ("@@") is rarer than the letters
     ("atmMyX20Docsatsxdotnim_", "@m", "My Docs/x.nim"),

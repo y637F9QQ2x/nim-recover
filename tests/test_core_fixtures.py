@@ -2,10 +2,16 @@
 
 The expectations come from the generated C of each build (its nimcache), not
 from this plugin: the string literals and type names the C code defines and
-the file each initialisation procedure was generated into.
+the file each initialisation procedure was generated into.  The fixtures keep
+only what the Nim compiler generated (``tests/data/nim-src/sanitize.py``).
 """
 
+import base64
+import gzip
+import importlib.util
+import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -241,3 +247,82 @@ def test_decoded_names_mangle_back_to_the_symbol(name, analyses):
         assert symbol.exact and mangle(symbol.name) == match.group("name"), symbol.raw
         checked += 1
     assert checked >= 50 or _native(name) or nf.build(name)["backend"] == "cpp"
+
+
+def test_export_lists_the_named_type_information():
+    from nim_recover.core.report import export
+
+    name = "nim2.2.10-orc-c-linux64-typenames"
+    data = export(analyze(nf.image(name), nf.symbols(name)))
+    dog = next(t for t in data["type_infos"] if t["name"] == "unknown.main.Dog:ObjectType")
+    assert dog["type"] == "main.Dog" and dog["depth"] == 2 and dog["size"] > 0 and dog["name_address"]
+
+
+# --------------------------------------------------------------------------- what the fixtures may contain
+
+
+def _sanitizer():
+    path = Path(__file__).resolve().parent / "data" / "nim-src" / "sanitize.py"
+    spec = importlib.util.spec_from_file_location("nim_recover_fixture_sanitize", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+#: Text that only the C runtime, the other linked libraries or a build machine would have left in a fixture (the
+#: directory names are spelled in pieces, so that searching the repository for machine paths finds none).
+FOREIGN_TEXT = (b"GCC: (", b"Mingw", b"mingw", b"pseudo relocation", b"_matherr", b"VirtualQuery", b"dragonbox",
+                b"schubfach", b"/" + b"home/", b"/" + b"Users/", b"/" + b"root/", b"nim" + b"fix/", b"C:" + b"\\",
+                b"C:" + b"/")
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_fixture_holds_only_what_the_nim_compiler_generated(name):
+    """Sanitizing a fixture again changes nothing: no C runtime or library bytes, symbols or build paths are left."""
+    sanitizer = _sanitizer()
+    fixture = nf.load(name)
+    assert fixture["sanitized"] == sanitizer.SANITIZE_VERSION
+    assert sanitizer.sanitize(fixture) == fixture
+    # the stored JSON is exactly what sanitize.py writes (the gzip header differs between Python versions)
+    stored = gzip.decompress((nf.FIXTURES / f"{name}.json.gz").read_bytes())
+    assert gzip.decompress(sanitizer.dump(fixture)) == stored
+    assert (nf.FIXTURES / f"{name}.json.gz").stat().st_size <= 64 * 1024
+    blobs = [base64.b64decode(r["data"]) for r in fixture["regions"] if r["data"]]
+    blobs.append(json.dumps(fixture["expected"]).encode())
+    blobs.append(json.dumps(fixture["symbols"]).encode())
+    for blob in blobs:
+        assert not [text for text in FOREIGN_TEXT if text in blob], name
+    assert all(defined for *_rest, defined, _text in fixture["symbols"])   # no imports
+
+
+def test_sanitizer_zeroes_foreign_bytes_and_replaces_build_paths():
+    sanitizer = _sanitizer()
+    flag = 1 << 62
+    literal = b"hello"
+    header = (len(literal)).to_bytes(8, "little") + (len(literal) | flag).to_bytes(8, "little")
+    path = b"/build/agent7/tc/nim-2.2.10/lib/system.nim"   # a build machine's directory
+    data = header + literal + b"\x00" * 3 + b"GCC: (GNU) 15\x00" + b"fatal.nim\x00" + path + b"\x00\x00"
+    fixture = {
+        "file": {"ptr": 8}, "regions": [{"name": ".rodata", "addr": 0x1000, "size": len(data), "flags": "r",
+                                         "data": base64.b64encode(data).decode()}],
+        "symbols": [[0x2000, "FUNC", 0, "GLOBAL", "symtab", True, "greet__main_u56"],
+                    [0x2010, "FUNC", 0, "GLOBAL", "symtab", True, "frame_dummy"],
+                    [0x2020, "FUNC", 0, "GLOBAL", "symtab", True, "toDecimal64__stdZprivateZdragonbox_u1"],
+                    [0, "FUNC", 0, "GLOBAL", "dynsym", False, "puts@GLIBC_2.2.5"]],
+        "expected": {"literals": [["v1", "hello"]], "rtti": [], "exception_names": [], "node_names": [],
+                     "functions": [["greet__main_u56", "@m", "main"],
+                                   ["toDecimal64__stdZprivateZdragonbox_u1", "@p", "std/private/dragonbox"]]},
+    }
+    result = sanitizer.sanitize(fixture)
+    kept = base64.b64decode(result["regions"][0]["data"])
+    assert len(kept) == len(data) and kept.startswith(header + literal + b"\x00")
+    assert b"GCC" not in kept and b"fatal.nim\x00" in kept
+    assert b"agent7" not in kept and b"/nim-2.2.10/lib/system.nim\x00" in kept
+    neutral = sanitizer.placeholder(len(b"/build/agent7/tc"))
+    assert len(neutral) == len(b"/build/agent7/tc") and neutral + b"/nim-2.2.10/lib/system.nim" in kept
+    assert sanitizer.placeholder(4) == b"/xxx"
+    assert [s[-1] for s in result["symbols"]] == ["greet__main_u56"]
+    assert result["expected"]["functions"] == [["greet__main_u56", "@m", "main"]]
+    assert sanitizer.sanitize(result) == result
+    assert fixture["regions"][0]["data"] == base64.b64encode(data).decode()   # the input is not changed
+    assert json.loads(gzip.decompress(sanitizer.dump(result))) == result

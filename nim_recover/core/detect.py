@@ -24,7 +24,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from .demangle import (KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_LITERAL, KIND_MAIN, KIND_MARKER, KIND_PROC,
                        KIND_RTTI, KIND_RUNTIME, SCHEME_HASH, SCHEME_ITANIUM, SCHEME_V16, SCHEME_V160, SCHEME_V24,
                        NimSymbol)
-from .image import MemoryImage
+from .image import MemoryImage, find_bytes
 from .modulename import STYLE_DIGITS
 
 __all__ = ["MARKERS", "THRESHOLD", "BuildHints", "Detection", "build_hints", "detect", "find_markers"]
@@ -116,7 +116,7 @@ def find_markers(image: MemoryImage) -> List[bytes]:
     """The :data:`MARKERS` that occur in the data regions of ``image``."""
     found = []
     for marker, _weight in MARKERS:
-        if any(region.data.find(marker) >= 0 for region in image.regions):
+        if any(find_bytes(region.data, marker) >= 0 for region in image.regions):
             found.append(marker)
     return found
 

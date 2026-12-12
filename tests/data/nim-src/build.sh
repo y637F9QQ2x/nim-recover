@@ -3,8 +3,12 @@
 # Usage: build.sh <toolchain root containing nim-<version>/> <output dir>
 # Needs gcc/g++ (with -m32 multilib for the i386 builds) and x86_64-w64-mingw32-gcc.
 set -u
-TC=${1:-$HOME/nimfix/tc}
-OUT=${2:-$HOME/nimfix/build}
+if [ $# -ne 2 ]; then
+  echo "usage: $0 <toolchain root containing nim-<version>/> <output dir>" >&2
+  exit 2
+fi
+TC=$1
+OUT=$2
 HERE=$(cd "$(dirname "$0")" && pwd)
 rm -rf "$OUT/src" && mkdir -p "$OUT/src" "$OUT/bin"
 cp -r "$HERE/proj" "$HERE/nimble" "$OUT/src/"

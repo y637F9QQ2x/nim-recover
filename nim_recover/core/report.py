@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .demangle import KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_PROC, NimSymbol
+from .errors import AnalysisCancelled
 from .modulename import CATEGORY_NIMBLE, CATEGORY_PROJECT, CATEGORY_STDLIB, ModulePath
 from .recover import Entry, NimAnalysis
 from .rtti import RttiName, TypeInfo
-from .strings import KIND_V1, KIND_V2, NimString, describe_value
+from .strings import KIND_V1, KIND_V2, NimString, StringScan, describe_value
 
 __all__ = [
-    "MAX_NAME", "MAX_REPORT_STRINGS", "export", "function_names", "markdown_report", "metadata_summary",
-    "plaintext_report", "rtti_label", "sanitize_name", "string_label",
+    "MAX_NAME", "MAX_REPORT_STRINGS", "METADATA_FORMAT", "METADATA_VERSION", "export", "function_names",
+    "markdown_report", "metadata_summary", "plaintext_report", "read_state", "rtti_label", "sanitize_name",
+    "string_label",
 ]
+
+Cancelled = Optional[Callable[[], bool]]
 
 #: Longest symbol name given to Binary Ninja.
 MAX_NAME = 1024
+#: The ``format`` and ``version`` of the summary :func:`metadata_summary` makes for a view's metadata store.
+METADATA_FORMAT = "nim-recover-state"
+METADATA_VERSION = 1
 #: String literals listed in a report (the export has all of them).
 MAX_REPORT_STRINGS = 300
 _LABEL_CHARS = 40
@@ -228,8 +235,19 @@ def _type_info_dict(info: TypeInfo) -> Dict[str, object]:
             "destructor": info.destructor, "trace": info.trace, "display": info.display}
 
 
-def export(analysis: NimAnalysis) -> Dict[str, object]:
-    """Everything in the analysis as JSON-compatible data."""
+def _string_items(strings: StringScan, cancelled: Cancelled) -> List[Dict[str, object]]:
+    items: List[Dict[str, object]] = []
+    for index, s in enumerate(strings.strings):
+        if index % 64 == 0 and cancelled is not None and cancelled():
+            raise AnalysisCancelled("export cancelled")  # a literal can be tens of megabytes
+        items.append({"address": s.address, "kind": s.kind, "length": s.length, "data_address": s.data_address,
+                      "value": describe_value(s.value), "refs": list(s.refs)})
+    return items
+
+
+def export(analysis: NimAnalysis, cancelled: Cancelled = None) -> Dict[str, object]:
+    """Everything in the analysis as JSON-compatible data; ``cancelled`` is polled every 64 string literals and
+    stops the export with :class:`~.errors.AnalysisCancelled`."""
     d = analysis.detection
     h = analysis.hints
     strings = analysis.strings
@@ -247,9 +265,7 @@ def export(analysis: NimAnalysis) -> Dict[str, object]:
                      "functions": list(m.functions), "data": list(m.data), "init": list(m.init)}
                     for m in analysis.modules],
         "strings": None if strings is None else {
-            "kind": strings.kind, "truncated": strings.truncated,
-            "items": [{"address": s.address, "kind": s.kind, "length": s.length, "data_address": s.data_address,
-                       "value": describe_value(s.value), "refs": list(s.refs)} for s in strings.strings]},
+            "kind": strings.kind, "truncated": strings.truncated, "items": _string_items(strings, cancelled)},
         "type_chains": [{"address": n.address, "text": n.text, "types": [t.qualified for t in n.chain]}
                         for n in analysis.chains],
         "type_infos": [_type_info_dict(i) for i in analysis.type_infos],
@@ -260,10 +276,16 @@ def export(analysis: NimAnalysis) -> Dict[str, object]:
 
 
 def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
-    """A small summary for a view's metadata store (only strings, numbers, booleans and lists of strings)."""
+    """A small summary for a view's metadata store (only strings, numbers, booleans and lists of strings).
+
+    ``format`` and ``version`` (:data:`METADATA_FORMAT`, :data:`METADATA_VERSION`)
+    identify the layout, so a later layout can be told from corrupt data.
+    """
     h = analysis.hints
     strings = analysis.strings
     return {
+        "format": METADATA_FORMAT,
+        "version": METADATA_VERSION,
         "is_nim": analysis.is_nim,
         "score": float(analysis.detection.score),
         "nim_version": h.nim_version or "",
@@ -278,6 +300,59 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
         "type_infos": len(analysis.type_infos),
         "decoded": sorted(analysis.decoded),
     }
+
+
+#: The fields of :func:`metadata_summary` (besides ``format`` and ``version``), their types and defaults (a list
+#: field defaults to an empty list).
+_STATE_FIELDS: Tuple[Tuple[str, type, object], ...] = (
+    ("is_nim", bool, False), ("score", float, 0.0), ("nim_version", str, ""), ("version_range", str, ""),
+    ("memory", str, ""), ("backend", str, ""), ("symbols", int, 0), ("modules", int, 0), ("strings", int, 0),
+    ("string_kind", str, ""), ("type_chains", int, 0), ("type_infos", int, 0), ("decoded", list, None),
+)
+
+
+def _state_field(value: object, kind: type, default: object) -> object:
+    if kind is bool:
+        return value if isinstance(value, bool) else default
+    if kind is float:
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and value == value  # not NaN
+        return float(value) if ok else default  # type: ignore[arg-type]
+    if kind is int:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+    if kind is list:
+        return sorted({item for item in value if isinstance(item, str)}) if isinstance(value, list) else []
+    return value if isinstance(value, str) else default
+
+
+def read_state(value: object) -> Optional[Dict[str, object]]:
+    """A summary stored by :func:`metadata_summary`, in the current layout; ``None`` when ``value`` is not one.
+
+    * the current layout (``format`` :data:`METADATA_FORMAT`, ``version``
+      :data:`METADATA_VERSION`) is read as it is;
+    * the summary of version 1.0.0 of this plugin, which had neither
+      ``format`` nor ``version``, is read as version 0 and carried over to
+      the current layout (same fields);
+    * a summary of a later version is read for the fields this version
+      knows, and keeps its ``version`` so a caller can tell;
+    * anything else (not a dictionary, another ``format``, a ``version``
+      that is not a non-negative integer) gives ``None``.
+
+    A field that is missing or of the wrong type gets its default
+    (``False``, ``0``, ``""`` or an empty list), so corrupt data never raises.
+    """
+    if not isinstance(value, dict):
+        return None
+    if "format" not in value and "version" not in value:
+        version = 0  # version 1.0.0: no layout marker
+    else:
+        version = value.get("version")
+        if value.get("format") != METADATA_FORMAT or not isinstance(version, int) or isinstance(version, bool) \
+                or version < 0:
+            return None
+    state: Dict[str, object] = {"format": METADATA_FORMAT, "version": max(version, METADATA_VERSION)}
+    for name, kind, default in _STATE_FIELDS:
+        state[name] = _state_field(value.get(name), kind, default)
+    return state
 
 
 def applied_rows(rows: Iterable[Tuple[str, int]]) -> List[Tuple[str, str]]:

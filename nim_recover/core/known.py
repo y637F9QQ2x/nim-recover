@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from typing import Dict, FrozenSet
+from types import MappingProxyType
+from typing import FrozenSet, Mapping
 
 __all__ = ["EXTERN_PREFIXES", "MAIN_PROCS", "RUNTIME_GLOBALS", "RUNTIME_PROCS", "STDLIB_BY_NAME", "STDLIB_MODULES"]
 
@@ -88,7 +89,7 @@ STDLIB_MODULES: FrozenSet[str] = frozenset({
 })
 
 #: Module name -> its path below ``lib/`` (``pure/`` and ``std/`` preferred where a name occurs twice).
-STDLIB_BY_NAME: Dict[str, str] = {
+STDLIB_BY_NAME: Mapping[str, str] = MappingProxyType({
     "LockFreeHash": "deprecated/pure/LockFreeHash",
     "algorithm": "pure/algorithm",
     "alloc": "system/alloc",
@@ -430,7 +431,7 @@ STDLIB_BY_NAME: Dict[str, str] = {
     "xmlparser": "pure/xmlparser",
     "xmltree": "pure/xmltree",
     "yrc": "system/yrc",
-}
+})
 
 RUNTIME_PROCS: FrozenSet[str] = frozenset({
     "FieldDiscriminantCheck", "GetThreadLocalVars", "SetCard", "SetEq", "SetLe", "SetLt", "SetMinus", "SetMul",
@@ -487,7 +488,7 @@ RUNTIME_GLOBALS: FrozenSet[str] = frozenset({
     "globalMarkersLen", "threadLocalMarkers", "threadLocalMarkersLen", "nimTypeRoot",
 })
 
-EXTERN_PREFIXES: Dict[str, str] = {
+EXTERN_PREFIXES: Mapping[str, str] = MappingProxyType({
     "ncpi": "pure/concurrency/cpuinfo",
     "nos": "pure/os",
     "nosp": "pure/osproc",
@@ -500,4 +501,4 @@ EXTERN_PREFIXES: Dict[str, str] = {
     "nsu": "pure/strutils",
     "nt": "pure/times",
     "nuc": "pure/unicode",
-}
+})

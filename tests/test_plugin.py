@@ -8,6 +8,7 @@ import binaryninja as bn
 import nimfixtures as nf
 from nim_recover import bn_adapter as adapter
 from nim_recover import plugin
+from test_core_strings import v2
 
 NAME = "nim2.2.10-orc-c-linux64"
 
@@ -98,7 +99,9 @@ def test_recover_all(view):
     s = task.summary
     assert s.functions_renamed > 150 and s.functions_grouped > 100 and s.strings_defined > 20 and s.errors == 0
     assert view.get_symbol_at(_greet()).full_name == "main::greet"
-    assert view.query_metadata("nim_recover")["modules"] == len(task.analysis.modules)
+    state = view.query_metadata("nim_recover.state")
+    assert state["modules"] == len(task.analysis.modules)
+    assert state["format"] == "nim-recover-state" and state["version"] == 1
     [(shown_view, title, md, text)] = bn.REPORTS
     assert shown_view is view and title == "Nim Recover: agent.bin"
     assert "| Functions renamed |" in md and "| Compiler version | 2.2 - 2.3 |" in md
@@ -106,7 +109,17 @@ def test_recover_all(view):
     assert any("Nim symbols (" in t for _l, t, _g in bn.LOG)
     assert task.progress_history[0] == "Nim Recover: analyzing" and len(task.progress_history) > 2
     assert bn.MESSAGES == [] and not plugin._RUNNING
-    assert adapter.table_for(view) is not None   # published for the string recognizer
+    assert adapter.table_for(view) is None       # no string recognizer is registered: nothing would read it
+
+
+def test_string_tables_are_published_for_a_registered_recognizer(view, monkeypatch):
+    monkeypatch.setitem(plugin._RECOGNIZER, "instance", object())
+    try:
+        plugin.define_strings(view)
+        table = adapter.table_for(view)
+        assert table is not None and table.by_address
+    finally:
+        adapter.forget_strings(view)
 
 
 @pytest.mark.parametrize("command, renamed, grouped, strings, rtti", [
@@ -195,6 +208,34 @@ def test_cache_misses_parts_and_session_errors(view, monkeypatch):
     monkeypatch.setattr(bn.BinaryView, "session_data", property(lambda self: Broken()))
     plugin.show_report_command(nf.view(NAME))
     assert any("could not cache" in t for level, t, _g in bn.LOG if level == "debug")
+
+
+def _stripped_view():
+    """No symbols; runtime strings worth 7 points (below the threshold of 10) and 25 text literals (10 more)."""
+    head = b"fatal.nim\0sysFatal\0"
+    blob = head + b"\0" * (-len(head) % 8) + b"".join(v2(f"message number {k}") for k in range(25))
+    return bn.BinaryView(blob, start=0x4000, segments=[bn.Segment(0x4000, len(blob), bn.SegmentFlag.SegmentReadable)])
+
+
+def test_detection_does_not_depend_on_the_command():
+    """A single-step command scans the literals too, which can be the evidence that decides detection."""
+    typed = plugin.label_types(_stripped_view())
+    recovered = plugin.recover_all(_stripped_view())
+    assert typed.analysis.is_nim == recovered.analysis.is_nim is True
+    assert typed.analysis.detection.score == recovered.analysis.detection.score
+
+
+def test_a_higher_max_strings_does_not_reuse_a_truncated_scan(view):
+    _register_settings(maxStrings=5)
+    first = plugin.show_report_command(view).analysis
+    assert len(first.strings.strings) == 5 and first.strings.truncated
+    plugin.show_report_command(view)
+    assert plugin.cached_analysis(view) is first            # the same setting: reused
+    bn.Settings().set_integer(plugin._key("maxStrings"), 1000)
+    second = plugin.show_report_command(view).analysis
+    assert second is not first and len(second.strings.strings) > 5
+    bn.Settings().set_integer(plugin._key("maxStrings"), 500)
+    assert plugin.show_report_command(view).analysis is second   # a complete scan serves a lower setting too
 
 
 def test_one_task_per_view(view):
@@ -291,6 +332,16 @@ def test_auto_run_event(view):
     assert len(view.mutations) == count
 
 
+@pytest.mark.parametrize("key", ["nim_recover", "nim_recover.state"])
+@pytest.mark.parametrize("value", [{"is_nim": True}, "corrupt", 7, ["x"]])
+def test_auto_run_skips_views_recovered_before(view, key, value):
+    """A database saved after a run (also by an earlier version, under the old key) is not changed again."""
+    _register_settings(autoRun=True, showReport=False)
+    view.store_metadata(key, value)
+    plugin._on_initial_analysis(view)
+    assert view.mutations == [] and not any(level == "error" for level, _t, _g in bn.LOG)
+
+
 def test_auto_run_errors_are_contained(monkeypatch):
     _register_settings(autoRun=True)
 
@@ -312,6 +363,16 @@ def test_export(view, tmp_path):
     assert any(s["qualified"] == "main::greet" for s in data["symbols"])
     assert bn.PROMPTS[0][1][2] == "agent.bin.nim-recover.json"
     assert any("Exported" in t for _l, t, _g in bn.LOG)
+
+
+def test_cancelled_export_writes_no_file(view, tmp_path):
+    plugin.show_report_command(view)            # the analysis is cached: the export itself sees the cancel
+    target = tmp_path / "out.json"
+    task = plugin.ExportTask(view, str(target))
+    task.cancel()
+    plugin._launch(view, task)
+    assert not task.completed and not target.exists() and not plugin._RUNNING
+    assert any("cancelled; nothing was changed" in t for _l, t, _g in bn.LOG)
 
 
 def test_export_cancelled_or_failing(view, tmp_path):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .demangle import (KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_MAIN, KIND_PROC, KIND_RUNTIME, SCHEME_ITANIUM,
@@ -34,8 +35,8 @@ Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
 
 #: Component names for the module categories.
-CATEGORY_LABELS = {CATEGORY_STDLIB: "Standard library", CATEGORY_PROJECT: "Project",
-                   CATEGORY_NIMBLE: "Nimble packages"}
+CATEGORY_LABELS = MappingProxyType({CATEGORY_STDLIB: "Standard library", CATEGORY_PROJECT: "Project",
+                                    CATEGORY_NIMBLE: "Nimble packages"})
 RUNTIME_LABEL = "Runtime"
 ROOT_LABEL = "Nim"
 _V160_HINT = re.compile(r"^[A-Za-z0-9_]+?_([a-zZO0-9]+)_\d+$")
@@ -144,9 +145,8 @@ def _check(cancelled: Cancelled) -> None:
 def _demangle_all(symbols: Sequence[SymbolInput], style: Optional[str], allow_160: bool,
                   cancelled: Cancelled) -> List[Tuple[SymbolInput, NimSymbol]]:
     found: List[Tuple[SymbolInput, NimSymbol]] = []
-    for index, item in enumerate(symbols):
-        if index % 256 == 0:  # a crafted symbol can take a large fraction of a second to decode
-            _check(cancelled)
+    for item in symbols:
+        _check(cancelled)  # a crafted symbol can take a large fraction of a second to decode
         result = demangle(item.name, style=style, allow_160=allow_160)
         if result is not None:
             found.append((item, result))
@@ -343,7 +343,10 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
         scan = scan_strings(image, kind=options.string_kind, max_length=options.max_literal,
                             max_strings=options.max_strings, progress=progress, cancelled=cancelled)
         if scan.truncated:
-            warnings.append(f"only the first {options.max_strings} string literals are reported")
+            if len(scan.strings) >= options.max_strings:
+                warnings.append(f"only the first {options.max_strings} string literals are reported")
+            else:
+                warnings.append("the string literal scan stopped at a limit")
         decoded.add("strings")
     _check(cancelled)
     sources: List[SourcePath] = []

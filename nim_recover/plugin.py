@@ -202,23 +202,31 @@ def _session(bv) -> Optional[Dict]:
     return data if isinstance(data, dict) else None
 
 
-def cached_analysis(bv) -> Optional[NimAnalysis]:
-    """The analysis of ``bv`` from an earlier command of this session (``None`` if absent or stale)."""
+def _cached_entry(bv) -> Optional[Tuple]:
+    """``(layout key, analysis, maxStrings it was made with)`` of an earlier command (``None`` if absent or
+    stale)."""
     data = _session(bv)
     entry = data.get(CACHE_KEY) if data is not None else None
     if not entry or entry[0] != _layout_key(bv):
         return None
-    return entry[1]
+    return entry
 
 
-def _cache(bv, analysis: NimAnalysis) -> NimAnalysis:
+def cached_analysis(bv) -> Optional[NimAnalysis]:
+    """The analysis of ``bv`` from an earlier command of this session (``None`` if absent or stale)."""
+    entry = _cached_entry(bv)
+    return entry[1] if entry is not None else None
+
+
+def _cache(bv, analysis: NimAnalysis, max_strings: int) -> NimAnalysis:
     data = _session(bv)
     if data is not None:
         try:
-            data[CACHE_KEY] = (_layout_key(bv), analysis)
+            data[CACHE_KEY] = (_layout_key(bv), analysis, max_strings)
         except Exception as exc:  # the session store is an optimization only
             adapter.log("debug", f"could not cache the analysis: {exc}")
-    adapter.publish_strings(bv, analysis)
+    if _RECOGNIZER:  # the recognizer is registered only at startup: without it the tables have no reader
+        adapter.publish_strings(bv, analysis)
     return analysis
 
 
@@ -277,19 +285,27 @@ class _Task(bn.BackgroundTaskThread):
 
     def _analysis(self, options: "Options", *, symbols: bool = True, strings: bool = True,
                   rtti: bool = True) -> NimAnalysis:
-        """The cached analysis when it has the parts asked for, else a new one."""
-        cached = cached_analysis(self.bv)
+        """The cached analysis when it has the parts asked for, else a new one.
+
+        A cached string scan that stopped at a lower ``maxStrings`` than the
+        current setting is not reused.
+        """
+        entry = _cached_entry(self.bv)
+        cached = entry[1] if entry is not None else None
         wanted = {name for name, on in (("symbols", symbols), ("strings", strings and options.max_strings > 0),
                                         ("rtti", rtti)) if on}
         if cached is not None and wanted <= cached.decoded:
-            return cached
+            cut_short = cached.strings is not None and cached.strings.truncated and \
+                options.max_strings > (entry[2] if len(entry) > 2 else 0)
+            if not cut_short:
+                return cached
         self._progress("Reading the view")
         image = adapter.image_from_view(self.bv)
         symbol_list = adapter.view_symbols(self.bv) if symbols else []
         recover = RecoverOptions(symbols=symbols, strings=strings and options.max_strings > 0, rtti=rtti,
                                  max_strings=max(1, options.max_strings))
         analysis = analyze(image, symbol_list, recover, progress=self._progress, cancelled=self._cancelled)
-        return _cache(self.bv, analysis)
+        return _cache(self.bv, analysis, options.max_strings)
 
 
 class AnalyzeTask(_Task):
@@ -326,7 +342,9 @@ class AnalyzeTask(_Task):
     def _run(self) -> None:
         mode = self.mode
         needs_symbols = mode in ("all", "rename", "components", "types", "report")
-        needs_strings = mode in ("all", "strings", "report")
+        # the literals are detection evidence too: without them a stripped binary that Recover All detects would
+        # not be detected by a single-step command (the scan runs once and is cached for the later commands)
+        needs_strings = mode in ("all", "strings", "report") or self.options.require_detection
         analysis = self.analysis = self._analysis(self.options, symbols=needs_symbols, strings=needs_strings,
                                                   rtti=True)
         name = _file_name(self.bv)
@@ -380,7 +398,7 @@ class ExportTask(_Task):
 
     def _run(self) -> None:
         analysis = self._analysis(self.options)
-        data = export(analysis)
+        data = export(analysis, cancelled=self._cancelled)
         data["file"] = _file_name(self.bv)
         target = Path(self.path)
         try:
@@ -510,11 +528,8 @@ def _on_initial_analysis(bv) -> None:
     try:
         if not Options.from_settings(bv).auto_run:
             return
-        try:
-            bv.query_metadata(adapter.METADATA_KEY)
-            return  # recovered before (a saved database)
-        except Exception:  # no stored metadata: not recovered yet
-            pass
+        if adapter.view_state_found(bv):
+            return  # recovered before (a saved database, also of version 1.0.0); corrupt data counts as well
         _launch(bv, AnalyzeTask(bv, "all", quiet=True))
     except Exception as exc:  # an event callback must never raise into the core
         adapter.log("error", f"automatic run failed: {exc}")

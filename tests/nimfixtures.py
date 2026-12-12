@@ -2,8 +2,10 @@
 
 Each ``tests/data/fixtures/<name>.json.gz`` holds the data sections (with the
 loader's relocations applied), the address ranges of code and ``.bss``, the
-symbol table and what the generated C (nimcache) says the binary contains.
-The name spells the build: ``nim<version>-<mm>-<backend>-<target>[-variant]``.
+Nim symbols and what the generated C (nimcache) says the binary contains.
+Only what the Nim compiler generated is kept: ``tests/data/nim-src/sanitize.py``
+zeroes the bytes and drops the symbols of the C runtime and the other linked
+libraries.  The name spells the build: ``nim<version>-<mm>-<backend>-<target>[-variant]``.
 """
 
 from __future__ import annotations

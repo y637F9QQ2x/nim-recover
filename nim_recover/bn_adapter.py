@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -13,18 +14,22 @@ from .core.demangle import KIND_RTTI
 from .core.errors import AnalysisCancelled
 from .core.image import MemoryImage, Region
 from .core.recover import ROOT_LABEL, RUNTIME_LABEL, Entry, NimAnalysis, SymbolInput
-from .core.report import function_names, metadata_summary, rtti_label, sanitize_name, string_label
+from .core.report import function_names, metadata_summary, read_state, rtti_label, sanitize_name, string_label
 from .core.strings import KIND_V1, NimString
 
 __all__ = [
-    "COMPONENT_ROOT", "LOGGER_NAME", "METADATA_KEY", "STRING_TYPE_NAME", "ApplyOptions", "ApplySummary",
-    "StringTable", "apply_analysis", "derived_string", "forget_strings", "group_components", "image_from_view", "log",
-    "publish_strings", "register_string_recognizer", "remove_components", "show_message", "show_report",
-    "table_for", "type_info_layout", "type_source", "ui_enabled", "view_arch", "view_key", "view_symbols",
+    "COMPONENT_ROOT", "LEGACY_METADATA_KEY", "LOGGER_NAME", "METADATA_KEY", "STRING_TYPE_NAME", "ApplyOptions",
+    "ApplySummary", "StringTable", "apply_analysis", "derived_string", "forget_strings", "group_components",
+    "image_from_view", "load_state", "log", "publish_strings", "register_string_recognizer", "remove_components",
+    "show_message", "show_report", "table_for", "type_info_layout", "type_source", "ui_enabled", "view_arch",
+    "view_key", "view_state_found", "view_symbols",
 ]
 
 LOGGER_NAME = "Nim Recover"
-METADATA_KEY = "nim_recover"
+#: Where the summary of a run is stored in the view's metadata (versioned: ``format`` and ``version`` keys).
+METADATA_KEY = "nim_recover.state"
+#: Where version 1.0.0 stored it, without ``format`` and ``version`` (still read, see :func:`load_state`).
+LEGACY_METADATA_KEY = "nim_recover"
 COMPONENT_ROOT = ROOT_LABEL
 #: Hard cap on the bytes read from a view into the memory image.
 MAX_IMAGE_BYTES = 1 << 31
@@ -85,7 +90,8 @@ def view_arch(bv) -> Tuple[int, bool]:
 
 _DATA_SEMANTICS = (2, 3)  # ReadOnlyDataSectionSemantics, ReadWriteDataSectionSemantics
 _CODE_SEMANTICS = 1
-_SKIPPED_SECTIONS = (".bss", ".tbss", ".sbss")
+#: Zero-fill sections (ELF and Mach-O): no literal, type name or source path can be in them.
+_SKIPPED_SECTIONS = (".bss", ".tbss", ".sbss", "__bss", "__common", "__thread_bss")
 
 
 def _spans(bv) -> Tuple[List[Tuple[int, int, str, bool]], List[Tuple[int, int]]]:
@@ -123,22 +129,71 @@ def _in_ranges(ranges: Sequence[Tuple[int, int]], addr: int) -> bool:
     return any(lo <= addr < hi for lo, hi in ranges)
 
 
+def _backed_ranges(bv) -> Optional[List[Tuple[int, int]]]:
+    """Merged ``(start, end)`` ranges of the bytes the segments of ``bv`` take from the file.
+
+    The rest of a segment (``.bss``-like memory, or a section declared
+    larger than the file holds) is zero-filled.  ``None`` when the view has
+    no segments or a segment does not say how much of it is backed.
+    """
+    segments = list(getattr(bv, "segments", None) or [])
+    if not segments:
+        return None
+    spans: List[Tuple[int, int]] = []
+    for segment in segments:
+        data_length = getattr(segment, "data_length", None)
+        if data_length is None:
+            return None
+        try:
+            start, end, backed = int(segment.start), int(segment.end), int(data_length)
+        except (TypeError, ValueError):
+            return None
+        stop = min(end, start + max(0, backed))
+        if stop > start:
+            spans.append((start, stop))
+    merged: List[Tuple[int, int]] = []
+    for lo, hi in sorted(spans):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _backed_pieces(start: int, end: int, backed: Optional[Sequence[Tuple[int, int]]]) -> List[Tuple[int, int]]:
+    """The parts of ``[start, end)`` that lie in ``backed`` (all of it when ``backed`` is ``None``)."""
+    if backed is None:
+        return [(start, end)]
+    return [(max(start, lo), min(end, hi)) for lo, hi in backed if lo < end and hi > start]
+
+
 def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
-    """The data sections of ``bv`` as a :class:`MemoryImage` (with the code ranges, without code bytes)."""
+    """The data sections of ``bv`` as a :class:`MemoryImage` (with the code ranges, without code bytes).
+
+    Only the bytes the file backs are read: zero-fill memory can hold no
+    literal, type name or source path.
+    """
     ptrsize, big_endian = view_arch(bv)
     data_spans, code = _spans(bv)
+    backed = _backed_ranges(bv)
     regions: List[Region] = []
     total = 0
+    skipped = 0
     for start, end, name, writable in data_spans:
-        length = end - start
-        if length <= 0:
+        if end - start <= 0:
             continue
-        if total + length > max_bytes:
-            log("warn", f"the view is larger than {max_bytes:#x} bytes; {name or hex(start)} is not analyzed")
-            continue
-        raw = bv.read(start, length) or b""
-        total += len(raw)
-        regions.append(Region(start, bytes(raw), name, writable))
+        pieces = _backed_pieces(start, end, backed)
+        skipped += (end - start) - sum(hi - lo for lo, hi in pieces)
+        for lo, hi in pieces:
+            length = hi - lo
+            if total + length > max_bytes:
+                log("warn", f"the view is larger than {max_bytes:#x} bytes; {name or hex(lo)} is not analyzed")
+                continue
+            raw = bv.read(lo, length) or b""
+            total += len(raw)
+            regions.append(Region(lo, bytes(raw), name, writable))
+    if skipped:
+        log("debug", f"{skipped:#x} bytes of zero-fill memory in data sections were not read")
     return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian, code=code)
 
 
@@ -567,6 +622,65 @@ def apply_analysis(bv, analysis: NimAnalysis, options: ApplyOptions, *, progress
     except Exception as exc:
         log("debug", f"could not store metadata: {exc}")
     return summary
+
+
+def _query(bv, key: str) -> Tuple[bool, object]:
+    """``(found, value)`` of the view's metadata ``key``."""
+    try:
+        return True, bv.query_metadata(key)
+    except Exception:  # not stored (KeyError), or an API without metadata
+        return False, None
+
+
+def view_state_found(bv) -> bool:
+    """The view holds the state of an earlier run under the current key or the key of version 1.0.0.
+
+    Any value counts, also one that cannot be read: a database saved after
+    a run is not changed again by the automatic run.
+    """
+    return _query(bv, METADATA_KEY)[0] or _query(bv, LEGACY_METADATA_KEY)[0]
+
+
+#: Longest JSON text :func:`load_state` parses (the summary is a small dictionary).
+_MAX_STATE_TEXT = 1 << 20
+
+
+def _decoded_state(value: object) -> object:
+    """``value``, or the object a JSON text in it holds (``None`` when the text is not JSON or too long)."""
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return value
+    if len(value) > _MAX_STATE_TEXT:
+        return None
+    try:
+        return json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def load_state(bv) -> Optional[Dict[str, object]]:
+    """The summary of the last run stored in ``bv``, in the current layout (``None`` when none can be read).
+
+    ``nim_recover.state`` is read first.  When it is absent or cannot be
+    read, the unversioned summary that version 1.0.0 stored under
+    ``nim_recover`` is carried over (read as version 0; see
+    :func:`~.core.report.read_state`).  A JSON text of the summary is
+    accepted too.  Nothing is written: the next run stores its summary
+    under ``nim_recover.state``.
+    """
+    for key in (METADATA_KEY, LEGACY_METADATA_KEY):
+        found, value = _query(bv, key)
+        if not found:
+            continue
+        try:
+            state = read_state(_decoded_state(value))
+        except Exception as exc:  # an unexpected metadata object must never break a command
+            log("debug", f"ignored the stored state under {key}: {exc}")
+            state = None
+        if state is not None:
+            return state
+    return None
 
 
 def _apply_renames(bv, analysis: NimAnalysis, summary: ApplySummary, progress: Progress,

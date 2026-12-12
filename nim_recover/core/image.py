@@ -12,18 +12,91 @@ from __future__ import annotations
 import bisect
 import struct
 from dataclasses import dataclass, field
-from typing import Iterable, List, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .errors import ParseError
 
-__all__ = ["MAX_CSTRING", "MemoryImage", "Region"]
+__all__ = ["FIND_WINDOW", "MAX_CSTRING", "MemoryImage", "Region", "find_bytes"]
 
 #: Default upper bound for NUL-terminated strings read with :meth:`MemoryImage.cstring`.
 MAX_CSTRING = 1 << 16
+#: Start positions one ``bytes.find`` call of :func:`find_bytes` covers.  A search over a whole region runs to the
+#: next hit in one call that holds the GIL (about 1.4 s for 2 GiB without a hit).
+FIND_WINDOW = 1 << 20
 
-_UNSIGNED = {1: "B", 2: "H", 4: "I", 8: "Q"}
+_UNSIGNED = MappingProxyType({1: "B", 2: "H", 4: "I", 8: "Q"})
 #: The byte order of this machine (``memoryview.cast`` reads words in it).
 _HOST_BIG_ENDIAN = struct.pack("=H", 1) == b"\x00\x01"
+
+
+def find_bytes(data: bytes, needle: bytes, start: int = 0, window: Optional[int] = None) -> int:
+    """``data.find(needle, start)``, from searches that each cover ``window`` start positions.
+
+    Each search also sees the ``len(needle) - 1`` bytes after its window, so
+    a match that starts in the window is found whole: the result is exactly
+    the one of a single search over the whole buffer.  ``window`` defaults
+    to :data:`FIND_WINDOW`.
+    """
+    if window is None:
+        window = FIND_WINDOW
+    if window < 1:
+        raise ValueError("the search window must be at least one byte")
+    size = len(data)
+    if not needle:
+        return data.find(needle, start)
+    if start < 0:
+        start = max(0, size + start)
+    overlap = len(needle) - 1
+    position = start
+    while position < size:
+        end = min(size, position + window + overlap)
+        hit = data.find(needle, position, end)
+        if hit >= 0:
+            return hit
+        if end >= size:
+            break
+        position += window
+    return -1
+
+
+class _SwappedWords(Sequence[int]):
+    """The words of a region whose byte order is not this machine's, unpacked when they are read.
+
+    A tuple of every word would take about 40 bytes of memory per word and
+    one long call to build; this keeps the region's bytes and unpacks a
+    word on indexing, and slices of about 1 MiB while iterating.
+    """
+
+    _CHUNK = 1 << 20
+
+    def __init__(self, view: memoryview, unpacker: struct.Struct, count: int) -> None:
+        self._view = view
+        self._unpacker = unpacker
+        self._count = count
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __getitem__(self, index: Union[int, slice]):  # type: ignore[override]
+        if isinstance(index, slice):
+            return tuple(self[i] for i in range(*index.indices(self._count)))
+        if not isinstance(index, int):
+            raise TypeError("word indices must be integers or slices")
+        i = index
+        if i < 0:
+            i += self._count
+        if not 0 <= i < self._count:
+            raise IndexError("word index out of range")
+        return self._unpacker.unpack_from(self._view, i * self._unpacker.size)[0]
+
+    def __iter__(self) -> Iterator[int]:
+        size = self._unpacker.size
+        chunk = max(size, self._CHUNK // size * size)
+        total = self._count * size
+        for offset in range(0, total, chunk):
+            for (value,) in self._unpacker.iter_unpack(self._view[offset:offset + chunk]):
+                yield value
 
 
 @dataclass(frozen=True)
@@ -174,8 +247,9 @@ class MemoryImage:
         """Every aligned pointer-sized word of ``region``, in order (the region's unaligned head is skipped).
 
         When the image has the byte order of this machine the words are a
-        view of the region's bytes, so a large region does not become a
-        tuple of millions of integers (about 40 bytes of memory per word).
+        view of the region's bytes, otherwise a sequence that unpacks them
+        when read, so a large region does not become a tuple of millions of
+        integers (about 40 bytes of memory per word).
         """
         p = self.ptrsize
         head = (-region.start) % p
@@ -186,4 +260,4 @@ class MemoryImage:
         code = "Q" if p == 8 else "I"
         if self.big_endian == _HOST_BIG_ENDIAN and struct.calcsize(code) == p:
             return view.cast(code)
-        return struct.unpack(f"{'>' if self.big_endian else '<'}{usable // p}{code}", view)
+        return _SwappedWords(view, struct.Struct((">" if self.big_endian else "<") + code), usable // p)

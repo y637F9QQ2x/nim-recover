@@ -9,20 +9,20 @@ from nim_recover.core.sources import SourcePath, find_source_paths, stdlib_versi
 
 
 def test_find_source_paths():
-    blob = (b"/home/u/tc/nim-2.2.10/lib/pure/strutils.nim\0"
+    blob = (b"/opt/tc/nim-2.2.10/lib/pure/strutils.nim\0"
             b"\x07\x00\x00\x00\x00\x00\x00\x40main.nim\0"            # the "@" byte of a string header
             b"main.nim(42, 3) `x > 0` \0"                            # an assertion message
-            b"C:\\Users\\a\\proj\\src\\app.nim\0"
+            b"C:\\work\\proj\\src\\app.nim\0"
             b"tables.nim\0"
             b"../shared/tools.nim:12\0"
             b"./x.nim\0"
             b".hidden.nim\0"
             b"a.nim\0"                                               # too short
             b"bad\xffname.nim\0"
-            b"/home/u/tc/nim-2.2.10/lib/pure/strutils.nim\0")        # a duplicate
+            b"/opt/tc/nim-2.2.10/lib/pure/strutils.nim\0")           # a duplicate
     found = find_source_paths(MemoryImage([Region(0x100, blob)]))
     paths = [s.path for s in found]
-    assert paths == ["/home/u/tc/nim-2.2.10/lib/pure/strutils.nim", "main.nim", "C:\\Users\\a\\proj\\src\\app.nim",
+    assert paths == ["/opt/tc/nim-2.2.10/lib/pure/strutils.nim", "main.nim", "C:\\work\\proj\\src\\app.nim",
                      "tables.nim", "../shared/tools.nim", "./x.nim"]
     first = found[0]
     assert first.address == 0x100 and first.absolute and first.nim_version == "2.2.10"

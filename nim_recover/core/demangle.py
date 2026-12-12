@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Iterable, Optional, Tuple
 
 from .cxxabi import CppName, demangle_itanium, demangle_msvc, split_vendor_suffix
@@ -89,7 +90,7 @@ _OF_CACHE = re.compile(r"^Nim_OfCheck_CACHE(?P<counter>\d+)$")
 _OBJECT_TYPE = "colonObjectType_"
 _STDCALL = re.compile(r"^(?P<name>[^@?]+)@\d+$")
 _NIM_C_TYPE = re.compile(r"^ty(?P<kind>[A-Z][A-Za-z]*)_(?P<name>[A-Za-z0-9_]*?)_?_" + _HASH_SYMBOL + r"{20,24}$")
-_INIT_KINDS = {"Init000": KIND_INIT, "DatInit000": KIND_DATINIT, "HcrInit000": KIND_HCRINIT}
+_INIT_KINDS = MappingProxyType({"Init000": KIND_INIT, "DatInit000": KIND_DATINIT, "HcrInit000": KIND_HCRINIT})
 #: Types that Nim's own ``--debugger:native`` encoder writes by name (a C++ compiler would use builtin codes).
 _NIM_TYPE_NAMES = frozenset({
     "string", "cstring", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
@@ -97,8 +98,9 @@ _NIM_TYPE_NAMES = frozenset({
     "lent", "sink", "openArray", "array", "set", "tuple", "proc", "varargs", "uncheckedArray", "typeDesc", "static",
     "nil", "empty", "anything", "or", "and", "builtInTypeClass",
 })
-_NIM_C_TYPE_NAMES = {"NimStringV2": "string", "NimStringDesc": "string", "NimStringDesc*": "string", "NI": "int",
-                     "NU": "uint", "NIM_BOOL": "bool", "NIM_CHAR": "char", "NCSTRING": "cstring"}
+_NIM_C_TYPE_NAMES = MappingProxyType({"NimStringV2": "string", "NimStringDesc": "string", "NimStringDesc*": "string",
+                                      "NI": "int", "NU": "uint", "NIM_BOOL": "bool", "NIM_CHAR": "char",
+                                      "NCSTRING": "cstring"})
 
 
 @dataclass(frozen=True)

@@ -17,10 +17,11 @@ to C or C++ and its binaries look unfamiliar to analysts. Every procedure name
 carries a mangled module path and a counter (`dollar___systemZdollars_u3`),
 string literals are length-prefixed objects that string scans miss or split,
 and the runtime and standard library make up most of the functions. Binary
-Ninja does not decode Nim names or literals by itself, and the existing Nim
-tooling targets IDA Pro, Ghidra or standalone use (see [Prior art and credits](#prior-art-and-credits)). This
-extension brings the same kind of recovery to Binary Ninja, so the project's
-own code stands out from the runtime.
+Ninja does not decode Nim names or literals by itself. The established Nim
+tools serve IDA Pro, Ghidra or standalone use (see [Prior art](#prior-art));
+this extension is a small helper that tries to offer a similar kind of
+recovery inside Binary Ninja, so that the project's own code stands out from
+the runtime.
 
 ## Installation
 
@@ -79,7 +80,7 @@ dependencies outside the standard library.
   `../.nimble/pkgs2/winim-3.9.4-<hash>/winim/lean` -> package `winim`).
 - **Renaming.** Functions become `module::name` (`main::greet`,
   `strutils::split`, `main::DatInit000`); the mangled name stays the symbol's
-  raw name. Names you gave and names from debug information are kept.
+  raw name. Names you gave are kept.
 - **Components.** Functions are grouped into `Nim` / `Project`,
   `Nimble packages` (by package), `Standard library` (one component per
   module) and `Runtime`.
@@ -107,42 +108,45 @@ dependencies outside the standard library.
 
 | Command | What it does |
 |---|---|
-| Recover All | Everything below that changes the view. |
-| Rename Functions | Demangles the Nim function names to `module::name`. |
-| Group Functions into Components | Groups the Nim functions by package and module. |
-| Define String Literals | Types and labels the string literals and NimStringV2 constants. |
-| Label Type Information | Labels the type names and types the type information records. |
-| Show Report (No Changes) | Detects Nim and reports what was found without changing the view. |
-| Export Analysis... | Saves the demangled symbols, modules, strings, type names and source paths as JSON. |
-| Demangle Name... | Demangles one name you type (uses the decoding style of the current view once analyzed). |
-| Remove Nim Components | Removes the `Nim` component tree. |
+| `Plugins > Nim Recover > Recover All` | Everything below that changes the view. |
+| `Plugins > Nim Recover > Rename Functions` | Demangles the Nim function names to `module::name`. |
+| `Plugins > Nim Recover > Group Functions into Components` | Groups the Nim functions by package and module. |
+| `Plugins > Nim Recover > Define String Literals` | Types and labels the string literals and NimStringV2 constants. |
+| `Plugins > Nim Recover > Label Type Information` | Labels the type names and types the type information records. |
+| `Plugins > Nim Recover > Show Report (No Changes)` | Detects Nim and reports what was found without changing the view. |
+| `Plugins > Nim Recover > Export Analysis...` | Saves the demangled symbols, modules, strings, type names and source paths as JSON. |
+| `Plugins > Nim Recover > Demangle Name...` | Demangles one name you type (uses the decoding style of the current view once analyzed). |
+| `Plugins > Nim Recover > Remove Nim Components` | Removes the `Nim` component tree. |
 
 Notes:
 
-- Every command runs as a background task with progress and Cancel. The
-  renames, data types and labels of one command are a single undo step;
-  cancelling while they are applied undoes them. Components are created after
-  that step and are removed with Remove Nim Components.
+- Commands that read the whole view
+  (all except Demangle Name... and Remove Nim Components) run as background
+  tasks with progress and Cancel. The renames, data types and labels of one
+  command are a single undo step; cancelling while they are applied undoes
+  them. Components are created after that step and are removed with Remove
+  Nim Components.
 - The analysis of a view is kept for the session, so a second command does
-  not analyze the view again.
+  not analyze the view again (unless `maxStrings` was raised after a string
+  literal scan that stopped at the old limit).
 - A view that is not detected as a Nim binary is not changed (the report is
   still shown); turn off `requireDetection` to apply what was found anyway.
 - Running a command twice changes nothing the second time.
 
 Settings:
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `nim_recover.renameFunctions` | true | Rename Nim functions to `module::name`. |
-| `nim_recover.createComponents` | true | Group the functions into components. |
-| `nim_recover.defineStrings` | true | Type and label the string literals and NimStringV2 constants. |
-| `nim_recover.labelTypes` | true | Label type names and type the TNimType/TNimTypeV2 records. |
-| `nim_recover.comments` | true | Comment labelled type information with its type or inheritance chain. |
-| `nim_recover.requireDetection` | true | Only change views detected as Nim binaries. |
-| `nim_recover.maxStrings` | 200000 | Stop after this many string literals (0 disables the scan). |
-| `nim_recover.showReport` | true | Show the report after a command that changes the view. |
-| `nim_recover.autoRun` | false | Run Recover All when the initial analysis of a newly opened Nim binary finishes. |
-| `nim_recover.stringRecognizer` | false | Register a decompiler string recognizer for Nim literals (takes effect after a restart; Python recognizers run for every constant, so leave it off for very large binaries). |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `nim_recover.renameFunctions` | Rename functions | true | Rename Nim functions to `module::name`. |
+| `nim_recover.createComponents` | Group functions into components | true | Group the functions into components. |
+| `nim_recover.defineStrings` | Define string literals | true | Type and label the string literals and NimStringV2 constants. |
+| `nim_recover.labelTypes` | Label type information | true | Label type names and type the TNimType/TNimTypeV2 records. |
+| `nim_recover.comments` | Comment type names | true | Comment labelled type information with its type or inheritance chain. |
+| `nim_recover.requireDetection` | Only change Nim binaries | true | Only change views detected as Nim binaries. |
+| `nim_recover.maxStrings` | Maximum string literals | 200000 | Stop after this many string literals (0 disables the scan). |
+| `nim_recover.showReport` | Show report | true | Show the report after a command that changes the view. |
+| `nim_recover.autoRun` | Run automatically | false | Run Recover All when the initial analysis of a newly opened Nim binary finishes. |
+| `nim_recover.stringRecognizer` | Show Nim strings in decompiled code | false | Register a decompiler string recognizer for Nim literals (takes effect after a restart; Python recognizers run for every constant, so leave it off for very large binaries). |
 
 ### Scripting
 
@@ -150,13 +154,20 @@ After a command that changed the view, a summary is stored in the view
 metadata:
 
 ```python
-info = bv.query_metadata("nim_recover")
+info = bv.query_metadata("nim_recover.state")
 info["is_nim"], info["nim_version"], info["version_range"], info["memory"], info["backend"]
 ```
 
-Keys: `is_nim`, `score`, `nim_version`, `version_range`, `memory`, `backend`,
-`symbols`, `modules`, `strings`, `string_kind`, `type_chains`, `type_infos`,
-`decoded`.
+Keys: `format` (`"nim-recover-state"`), `version` (the layout of the summary,
+currently `1`), `is_nim`, `score`, `nim_version`, `version_range`, `memory`,
+`backend`, `symbols`, `modules`, `strings`, `string_kind`, `type_chains`,
+`type_infos`, `decoded`. Version 1.0.0 stored the same summary without
+`format` and `version` under the key `nim_recover`. Such a database keeps its
+state: the plugin reads the old summary as version 0 and carries it over to
+the current layout, a view with either key counts as recovered for
+`autoRun`, and the next command that changes the view stores its summary
+under `nim_recover.state`. Data under these keys that cannot be read is
+ignored without an error.
 
 The analysis in `nim_recover.core` uses only the Python standard library and
 works without Binary Ninja:
@@ -193,22 +204,35 @@ a `MemoryImage` of the data sections and a list of `SymbolInput`.
 - MSVC-mangled names are demangled to their name and scopes (not their
   parameters). Builds made with MSVC or Clang, and Mach-O binaries, are not
   part of the test fixtures.
+- On 32-bit builds string literals of 16 MiB or more are not found (on
+  64-bit builds the limit is 64 MiB).
 
-## Prior art and credits
+## Prior art
 
-[nimfilt](https://github.com/eset/nimfilt) by ESET (BSD-2-Clause) demangles
-Nim names, groups functions by package and types Nim strings in IDA Pro and
-Ghidra; its approach and its description of the naming rules in
-`compiler/msgs.nim` and `compiler/ccgtypes.nim` were a reference for this
-extension, which implements the rules independently from the compiler
-sources and contains no nimfilt code.
-[Nim-IDA-FLIRT-Generator](https://github.com/Cisco-Talos/Nim-IDA-FLIRT-Generator)
-by Cisco Talos builds IDA signatures for stripped Nim binaries.
-[nimrod](https://github.com/ATRAPSLLC/nimrod) by ATRAPS LLC (Apache-2.0) is
-a Rust library that likewise detects Nim binaries and recovers their names,
-strings, type information and build details; this extension shares no code
-with it. The naming rules come from the
-[Nim compiler](https://github.com/nim-lang/Nim) (MIT license).
+This extension builds on the work of others, with sincere thanks to their
+authors. The tools below cover this ground for IDA Pro, Ghidra and
+standalone use; Nim Recover is only a modest, partial helper for Binary Ninja
+users that follows the same public material.
+
+- [nimfilt](https://github.com/eset/nimfilt) by ESET (BSD-2-Clause license)
+  demangles Nim names, groups functions by package and types Nim strings in
+  IDA Pro and Ghidra. Its approach and its explanation of the naming rules in
+  `compiler/msgs.nim` and `compiler/ccgtypes.nim` were a valuable guide while
+  this extension was written.
+- [Nim-IDA-FLIRT-Generator](https://github.com/Cisco-Talos/Nim-IDA-FLIRT-Generator)
+  by Cisco Talos (Apache-2.0 license) builds IDA FLIRT signatures for the Nim
+  runtime, which helps with stripped Nim binaries.
+- [nimrod](https://github.com/ATRAPSLLC/nimrod) by ATRAPS LLC (Apache-2.0
+  license) is a Rust library that detects Nim binaries and recovers their
+  names, strings, type information and build details.
+
+No code from these projects is used; this implementation follows the public
+Nim compiler sources and documentation of the
+[Nim project](https://github.com/nim-lang/Nim) (MIT license), to which the
+naming rules, string layouts and type information formats belong, and the
+public Itanium C++ ABI specification for the C++ names of `nim cpp` builds.
+This extension is not affiliated with or endorsed by ESET, Cisco Talos,
+ATRAPS LLC or the Nim project.
 
 ## Development
 
@@ -224,7 +248,11 @@ python -m pytest tests/
 The tests run against 28 fixtures reduced from real builds by Nim 1.6.20,
 2.0.16, 2.2.10 and 2.4.2 (refc and ARC/ORC, C and C++ backends, x86-64 and
 x86 ELF, x86-64 PE, release, debug, `--debugger:native` and `nimTypeNames`
-variants). Their expectations come from the generated C of each build; see
+variants). Their expectations come from the generated C of each build. A
+fixture keeps only what the Nim compiler generated from the test program and
+the MIT-licensed part of the Nim standard library: the bytes and symbols of
+the C runtime and the other linked libraries are removed and build paths are
+replaced (`tests/data/nim-src/sanitize.py`, checked by the tests); see
 `tests/data/PROVENANCE.md` for how they were made.
 
 `tests/test_fake_api_conformance.py` checks the fake API against the real
@@ -237,6 +265,13 @@ contains `binaryninja/` to point it at a specific installation:
 BN_PYTHON_API="/opt/binaryninja/python" python -m pytest tests/
 ```
 
+Optional environment variables of the tests:
+
+| Variable | Effect |
+|---|---|
+| `BN_PYTHON_API` | Directory that contains `binaryninja/`: the Python API sources the fake API is checked against (default: the usual installation folders; the check is skipped when none is found). |
+| `NIM_RECOVER_PERF` | `1` runs the wall-clock benchmark that checks that scanning a 64 MiB region does not hold the interpreter for more than 0.25 s at a time (skipped by default). |
+
 Coverage of the core (line and branch, at least 90% on CI):
 
 ```
@@ -246,7 +281,10 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+The name decoding in `nim_recover/core` was written from the Nim compiler's
+sources, and the test fixtures contain data that the Nim compiler generated
+from its standard library. The Nim project is distributed under the MIT
+license, Copyright (C) 2006-2026 Andreas Rumpf; its full notice is in
+`tests/data/PROVENANCE.md`.
 
-The fixtures contain data of the Nim standard library (MIT license, Copyright
-(C) 2006-2026 Andreas Rumpf); see `tests/data/PROVENANCE.md`.
+MIT, see [LICENSE](LICENSE).

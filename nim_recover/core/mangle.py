@@ -22,7 +22,8 @@ after it (``eqdestroy_`` -> ``=destroy``, ``breedeq_`` -> ``breed=``,
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from .errors import ParseError
 
@@ -34,13 +35,13 @@ SPECIAL_WORDS: Tuple[Tuple[str, str], ...] = (
     ("*", "star"), ("+", "plus"), ("-", "minus"), ("/", "slash"), ("\\", "backslash"), ("=", "eq"),
     ("<", "lt"), (">", "gt"), ("~", "tilde"), (":", "colon"), (".", "dot"), ("@", "at"), ("|", "bar"),
 )
-_WORD_OF: Dict[str, str] = dict(SPECIAL_WORDS)
-_CHAR_OF: Dict[str, str] = {word: char for char, word in SPECIAL_WORDS}
+_WORD_OF: Mapping[str, str] = MappingProxyType(dict(SPECIAL_WORDS))
+_CHAR_OF: Mapping[str, str] = MappingProxyType({word: char for char, word in SPECIAL_WORDS})
 #: Words by first letter, longest first (``backslash`` before ``bar``).
-_BY_INITIAL: Dict[str, Tuple[str, ...]] = {
+_BY_INITIAL: Mapping[str, Tuple[str, ...]] = MappingProxyType({
     initial: tuple(sorted((w for w in _CHAR_OF if w[0] == initial), key=len, reverse=True))
     for initial in {w[0] for w in _CHAR_OF}
-}
+})
 _HEX = "0123456789ABCDEF"
 _IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 #: Escaped ASCII bytes that occur in operators (``[]``, ``{}=``, ``()``) rather than in identifiers.

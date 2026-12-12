@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .errors import AnalysisCancelled, ParseError
 from .image import MemoryImage
@@ -123,7 +123,9 @@ def parse_type_name(text: str) -> TypeRef:
     """
     if not text or len(text) > MAX_TYPE_NAME or not _PRINTABLE.match(text):
         raise ParseError(f"not a type name: {text[:40]!r}")
-    match = _QUALIFIED.match(text)
+    # no group of the qualified form admits "|"; ruling it out first keeps the match linear (with a "|" in the
+    # text the lazy package group and the greedy name group backtrack quadratically)
+    match = _QUALIFIED.match(text) if "|" not in text else None
     if match is not None:
         return TypeRef(match.group("name"), match.group("module"), match.group("package"))
     if _HASH.match(text) and any(c.isdigit() for c in text) and any(c.isupper() for c in text):
@@ -146,16 +148,58 @@ def parse_type_chain(text: str) -> Tuple[TypeRef, ...]:
 #: A maximal run of printable bytes.  Runs are matched whole and the NUL after them is checked separately: a
 #: pattern ending in ``\x00`` would backtrack through a long run without a NUL from every start position.
 _PRINTABLE_RUN = re.compile(rb"[\x21-\x7e\x80-\xff]+")
+#: The rest of a printable run that reaches the end of a scan window.
+_PRINTABLE_TAIL = re.compile(rb"[\x21-\x7e\x80-\xff]*")
+#: Bytes one regular-expression call of :func:`_runs` examines.  One call over a whole region holds the GIL for
+#: as long as it takes (0.67 s for 64 MiB of zeros).
+_SCAN_WINDOW = 1 << 20
+#: Most entries of the per-scan cache of type names (it is cleared when full).
+_NAME_CACHE = 1 << 16
+
+
+def _runs(data: bytes, cancelled: Cancelled) -> Iterator[Tuple[int, int]]:
+    """``(start, end)`` of every match of ``_PRINTABLE_RUN.finditer(data)``, from calls that each examine about
+    :data:`_SCAN_WINDOW` bytes.
+
+    A run that reaches the end of a window is followed window by window
+    with ``_PRINTABLE_TAIL`` and reported whole; the next window starts
+    where it ends.  Anything else is exactly what one call over the whole
+    buffer finds.  ``cancelled`` is polled once per window.
+    """
+    window = _SCAN_WINDOW
+    size = len(data)
+    position = 0
+    while position < size:
+        if cancelled is not None and cancelled():
+            raise AnalysisCancelled("type information scan cancelled")
+        end = position + window
+        if end >= size:
+            for found in _PRINTABLE_RUN.finditer(data, position):
+                yield found.span()
+            return
+        resume = end
+        for found in _PRINTABLE_RUN.finditer(data, position, end):
+            start, stop = found.span()
+            if stop >= end:
+                while True:  # the run reaches the end of the window: follow it
+                    limit = min(size, stop + window)
+                    stop = _PRINTABLE_TAIL.match(data, stop, limit).end()  # type: ignore[union-attr]
+                    if stop < limit or limit >= size:
+                        break
+                yield start, stop
+                resume = stop
+                break
+            yield start, stop
+        position = resume
 
 
 def _cstrings(image: MemoryImage, cancelled: Cancelled):
     """``(address, text)`` of every NUL-terminated run of 3 or more printable UTF-8 bytes in the data regions."""
     for region in image.regions:
         data = region.data
-        for count, match in enumerate(_PRINTABLE_RUN.finditer(data)):
+        for count, (start, end) in enumerate(_runs(data, cancelled)):
             if count & 0xFFFF == 0 and cancelled is not None and cancelled():
                 raise AnalysisCancelled("type information scan cancelled")
-            start, end = match.span()
             if not 3 <= end - start <= MAX_TYPE_NAME or end >= len(data) or data[end] != 0:
                 continue
             try:
@@ -203,6 +247,8 @@ def _name_at(image: MemoryImage, address: int, cache: Dict[int, Optional[RttiNam
         result = RttiName(address, text, (parse_type_name(text),), KIND_NAME)
     except (ParseError, UnicodeDecodeError):
         result = None
+    if len(cache) >= _NAME_CACHE:
+        cache.clear()  # a pure memo: a crafted section can point at millions of distinct addresses
     cache[address] = result
     return result
 
@@ -228,7 +274,7 @@ def find_type_infos(image: MemoryImage, cancelled: Cancelled = None, max_infos: 
         words = image.words(region)
         base = region.start + (-region.start) % p
         for index, value in enumerate(words):
-            if index & 0x3FFFF == 0 and index and cancelled is not None and cancelled():
+            if index & 0xFFF == 0 and cancelled is not None and cancelled():
                 raise AnalysisCancelled("type information scan cancelled")
             if value == 0 or image.region_at(value) is None:
                 continue

@@ -22,7 +22,7 @@ import re
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (values as in the API's enums.py)
 
 
 class Endianness(enum.IntEnum):
@@ -553,10 +553,13 @@ def auto_symbol(sym_type: SymbolType, addr: int, name: str) -> CoreSymbol:
 
 class Segment:
     def __init__(self, start: int, length: int,
-                 flags: int = SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable) -> None:
+                 flags: int = SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable,
+                 data_length: Optional[int] = None) -> None:
         self._start = start
         self._length = length
         self.flags = int(flags)
+        # the bytes backed by the file (the rest is zero-filled); all of it unless a test says otherwise
+        self._data_length = length if data_length is None else data_length
 
     @property
     def start(self) -> int:
@@ -569,6 +572,10 @@ class Segment:
     @property
     def length(self) -> int:
         return self._length
+
+    @property
+    def data_length(self) -> int:
+        return self._data_length
 
     @property
     def executable(self) -> bool:
