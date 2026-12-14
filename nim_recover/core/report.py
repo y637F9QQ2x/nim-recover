@@ -13,9 +13,9 @@ from .rtti import RttiName, TypeInfo
 from .strings import KIND_V1, KIND_V2, NimString, StringScan, describe_value
 
 __all__ = [
-    "MAX_NAME", "MAX_REPORT_STRINGS", "METADATA_FORMAT", "METADATA_VERSION", "export", "function_names",
-    "markdown_report", "metadata_summary", "plaintext_report", "read_state", "rtti_label", "sanitize_name",
-    "string_label",
+    "MAX_NAME", "MAX_REPORT_STRINGS", "MAX_REPORT_TYPES", "METADATA_FORMAT", "METADATA_VERSION", "export",
+    "function_names", "markdown_report", "metadata_summary", "plaintext_report", "read_state", "rtti_label",
+    "sanitize_name", "string_label",
 ]
 
 Cancelled = Optional[Callable[[], bool]]
@@ -27,6 +27,8 @@ METADATA_FORMAT = "nim-recover-state"
 METADATA_VERSION = 1
 #: String literals listed in a report (the export has all of them).
 MAX_REPORT_STRINGS = 300
+#: Type chains and named type information records listed in a report (the export has all of them).
+MAX_REPORT_TYPES = 300
 _LABEL_CHARS = 40
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SLUG = re.compile(r"[^A-Za-z0-9]+")
@@ -164,10 +166,12 @@ def markdown_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[s
     types = list(analysis.chains) + [info.name for info in analysis.type_infos]
     if types or _nti_names(analysis):
         out += ["", "## Type information", "", "| Address | Type | Inheritance |", "|---|---|---|"]
-        for name in types:
+        for name in types[:MAX_REPORT_TYPES]:
             out.append(f"| {name.address:#x} | {_md(name.type.qualified)} | {_md(_chain_text(name))} |")
         for entry in _nti_names(analysis):
             out.append(f"| {entry.address:#x} | {_md(entry.symbol.type_name)} | refc NTI symbol |")
+        if len(types) > MAX_REPORT_TYPES:
+            out += ["", f"{len(types) - MAX_REPORT_TYPES} more type names are in the export."]
     if analysis.sources:
         out += ["", "## Source paths", ""]
         out += [f"- {_code(s.path)}" + (f" (Nim {_md(s.nim_version)})" if s.nim_version else "")
@@ -199,7 +203,9 @@ def plaintext_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[
         out += ["  " + "  ".join(row) for row in _module_rows(analysis)]
     types = list(analysis.chains) + [info.name for info in analysis.type_infos]
     if types:
-        out += ["", "Type information:"] + [f"  {n.address:#x}  {_chain_text(n)}" for n in types]
+        out += ["", "Type information:"] + [f"  {n.address:#x}  {_chain_text(n)}" for n in types[:MAX_REPORT_TYPES]]
+        if len(types) > MAX_REPORT_TYPES:
+            out.append(f"  {len(types) - MAX_REPORT_TYPES} more type names are in the export.")
     if analysis.sources:
         out += ["", "Source paths:"] + [f"  {s.path}" for s in analysis.sources[:200]]
     if analysis.strings is not None and analysis.strings.strings:

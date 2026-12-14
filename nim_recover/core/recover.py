@@ -24,7 +24,7 @@ from .image import MemoryImage
 from .known import STDLIB_BY_NAME, STDLIB_MODULES
 from .modulename import (CATEGORY_NIMBLE, CATEGORY_PROJECT, CATEGORY_STDLIB, STYLE_DIGITS, ModulePath, StyleVotes,
                          decode_unique_ords, simplify)
-from .rtti import RttiName, TypeInfo, find_type_chains, find_type_infos
+from .rtti import MAX_TYPE_CHAINS, MAX_TYPE_INFOS, RttiName, TypeInfo, find_type_chains, find_type_infos
 from .sources import SourcePath, find_source_paths, stdlib_version
 from .strings import MAX_LITERAL, MAX_STRINGS, StringScan, scan_strings
 
@@ -315,8 +315,12 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
     if options.rtti:
         if progress is not None:
             progress("Looking for run-time type information")
-        chains = find_type_chains(image, cancelled)
-        infos = find_type_infos(image, cancelled)
+        chains = find_type_chains(image, cancelled, MAX_TYPE_CHAINS)
+        if len(chains) >= MAX_TYPE_CHAINS:
+            warnings.append(f"only the first {MAX_TYPE_CHAINS} type chains are reported")
+        infos = find_type_infos(image, cancelled, MAX_TYPE_INFOS)
+        if len(infos) >= MAX_TYPE_INFOS:
+            warnings.append(f"only the first {MAX_TYPE_INFOS} type information records are reported")
         decoded.add("rtti")
     _check(cancelled)
     if options.symbols and symbols:

@@ -8,9 +8,9 @@ from nim_recover.core.demangle import demangle
 from nim_recover.core.errors import AnalysisCancelled
 from nim_recover.core.image import MemoryImage, Region
 from nim_recover.core.recover import Entry, RecoverOptions, SymbolInput, analyze
-from nim_recover.core.report import (MAX_NAME, MAX_REPORT_STRINGS, METADATA_FORMAT, METADATA_VERSION, applied_rows,
-                                     export, function_names, markdown_report, metadata_summary, plaintext_report,
-                                     read_state, rtti_label, sanitize_name, string_label)
+from nim_recover.core.report import (MAX_NAME, MAX_REPORT_STRINGS, MAX_REPORT_TYPES, METADATA_FORMAT, METADATA_VERSION,
+                                     applied_rows, export, function_names, markdown_report, metadata_summary,
+                                     plaintext_report, read_state, rtti_label, sanitize_name, string_label)
 from nim_recover.core.rtti import KIND_CHAIN, RttiName, TypeRef
 from nim_recover.core.strings import KIND_V2, NimString
 from test_core_strings import v2
@@ -83,6 +83,27 @@ def test_report_limits_and_minimal_analysis():
     md = markdown_report(empty, "t")
     assert "| Nim binary | no (score 0" in md and "- none" in md and "String literals" not in md
     assert "Symbols demangled" not in md and "Type names" not in md
+
+
+def _chain_rows(md):
+    return [line for line in md.splitlines() if line.startswith("| 0x") and " | main.T" in line]
+
+
+@pytest.mark.parametrize("extra", [0, 5])
+def test_report_lists_at_most_max_report_types_type_names(extra):
+    blob = b"".join(f"|pkg.main.T{i}|".encode() + b"\0" for i in range(MAX_REPORT_TYPES + extra))
+    analysis = analyze(MemoryImage([Region(0x8000, blob)]), ())
+    assert len(analysis.chains) == MAX_REPORT_TYPES + extra and analysis.warnings == ()
+    md = markdown_report(analysis, "t")
+    assert len(_chain_rows(md)) == MAX_REPORT_TYPES
+    text = plaintext_report(analysis, "t")
+    assert sum(1 for line in text.splitlines() if line.startswith("  0x") and "  main.T" in line) == MAX_REPORT_TYPES
+    assert len(export(analysis)["type_chains"]) == MAX_REPORT_TYPES + extra
+    if extra:
+        assert md.endswith(f"\n\n{extra} more type names are in the export.\n")
+        assert f"\n  {extra} more type names are in the export.\n" in text
+    else:
+        assert "more type names" not in md and "more type names" not in text
 
 
 def test_plaintext_report():

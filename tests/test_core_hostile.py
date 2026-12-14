@@ -22,13 +22,15 @@ import pytest
 
 import nimfixtures as nf
 from nim_recover.core import image as image_module
+from nim_recover.core import recover as recover_module
 from nim_recover.core import rtti, strings
 from nim_recover.core.cxxabi import MAX_OUTPUT, demangle_itanium, split_vendor_suffix
 from nim_recover.core.demangle import demangle
 from nim_recover.core.detect import find_markers
 from nim_recover.core.errors import AnalysisCancelled, LimitError, ParseError
 from nim_recover.core.image import MemoryImage, Region, find_bytes
-from nim_recover.core.recover import SymbolInput, analyze
+from nim_recover.core.recover import RecoverOptions, SymbolInput, analyze
+from nim_recover.core.report import MAX_REPORT_TYPES, export, markdown_report, plaintext_report
 from nim_recover.core.rtti import TypeRef
 from nim_recover.core.sources import find_source_paths, path_spans
 from nim_recover.core.strings import (KIND_V1, KIND_V2, MAX_LITERAL, MAX_STRINGS, NimString, NimStringRef, StringScan,
@@ -655,3 +657,74 @@ def test_type_info_name_cache_is_bounded():
     finally:
         tracemalloc.stop()
     assert found == [] and peak < 32 * 1024 * 1024
+
+
+def _minimal_chains(count):
+    """``count`` copies of the shortest type chain the scan accepts, ``|a.b.c|`` (8 bytes with its NUL)."""
+    return b"|a.b.c|\0" * count
+
+
+def test_type_chain_count_is_bounded():
+    """Every 8 bytes of a crafted section were one chain of a few hundred bytes of objects, kept for the session
+    (8 MiB of ``|a.b.c|`` strings held 378 MB)."""
+    base = 0x10000000
+    image = MemoryImage([Region(base, _minimal_chains(rtti.MAX_TYPE_CHAINS + 4096))])
+    tracemalloc.start()
+    try:
+        found = rtti.find_type_chains(image)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(found) == rtti.MAX_TYPE_CHAINS
+    assert found[0].address == base and found[-1].address == base + 8 * (rtti.MAX_TYPE_CHAINS - 1)
+    assert peak < 128 * 1024 * 1024
+
+
+def test_type_chain_memory_follows_the_limit_not_the_section():
+    """With a small limit an 8 MiB section of chains (a million of them) costs next to nothing."""
+    image = MemoryImage([Region(0x10000000, _minimal_chains(1 << 20))])
+    tracemalloc.start()
+    try:
+        found = rtti.find_type_chains(image, max_chains=1000)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(found) == 1000 and peak < 4 * 1024 * 1024
+
+
+def test_type_chain_limit_counts_the_chains_of_every_region():
+    image = MemoryImage([Region(0x1000, _minimal_chains(6)), Region(0x2000, _minimal_chains(6))])
+    found = rtti.find_type_chains(image, max_chains=10)
+    assert [n.address for n in found] == [0x1000 + 8 * i for i in range(6)] + [0x2000 + 8 * i for i in range(4)]
+    assert len(rtti.find_type_chains(image)) == 12
+    assert rtti.find_type_chains(image, max_chains=12) == rtti.find_type_chains(image)
+
+
+def test_analysis_reports_that_the_type_chains_were_cut():
+    image = MemoryImage([Region(0x10000000, _minimal_chains(rtti.MAX_TYPE_CHAINS + 4096))])
+    analysis = analyze(image)
+    assert len(analysis.chains) == rtti.MAX_TYPE_CHAINS
+    assert f"only the first {rtti.MAX_TYPE_CHAINS} type chains are reported" in analysis.warnings
+    md = markdown_report(analysis, "t")
+    rows = [line for line in md.splitlines() if line.startswith("| 0x") and line.endswith("| b.c | b.c |")]
+    assert len(rows) == MAX_REPORT_TYPES
+    assert f"{rtti.MAX_TYPE_CHAINS - MAX_REPORT_TYPES} more type names are in the export." in md
+    text = plaintext_report(analysis, "t")
+    assert sum(line.endswith("  b.c") for line in text.splitlines()) == MAX_REPORT_TYPES
+    assert len(export(analysis)["type_chains"]) == rtti.MAX_TYPE_CHAINS
+
+
+def test_analysis_reports_that_the_type_information_records_were_cut(monkeypatch):
+    """find_type_infos stopped at its limit without a word in the analysis."""
+    layout = rtti.type_info_layout(8)
+    record = bytearray(layout["end"])
+    record[layout["size"]:layout["size"] + 8] = (64).to_bytes(8, "little")
+    record[layout["align"]:layout["align"] + 2] = (8).to_bytes(2, "little")
+    record[layout["name"]:layout["name"] + 8] = (0x900).to_bytes(8, "little")
+    image = MemoryImage([Region(0x100, bytes(record) * 3), Region(0x900, b"RootObj\0")])
+    whole = analyze(image, options=RecoverOptions(strings=False))
+    assert len(whole.type_infos) == 3 and not [w for w in whole.warnings if "type information" in w]
+    monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 2)
+    cut = analyze(image, options=RecoverOptions(strings=False))
+    assert [info.address for info in cut.type_infos] == [0x100, 0x100 + layout["end"]]
+    assert "only the first 2 type information records are reported" in cut.warnings

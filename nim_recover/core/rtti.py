@@ -32,8 +32,8 @@ from .errors import AnalysisCancelled, ParseError
 from .image import MemoryImage
 
 __all__ = [
-    "KIND_CHAIN", "KIND_NAME", "MAX_TYPE_NAME", "RttiName", "TypeInfo", "TypeRef", "find_type_chains",
-    "find_type_infos", "parse_type_chain", "parse_type_name", "type_info_layout",
+    "KIND_CHAIN", "KIND_NAME", "MAX_TYPE_CHAINS", "MAX_TYPE_INFOS", "MAX_TYPE_NAME", "RttiName", "TypeInfo",
+    "TypeRef", "find_type_chains", "find_type_infos", "parse_type_chain", "parse_type_name", "type_info_layout",
 ]
 
 KIND_CHAIN = "chain"
@@ -42,6 +42,11 @@ KIND_NAME = "name"
 MAX_TYPE_NAME = 4096
 #: Deepest inheritance chain accepted.
 MAX_CHAIN = 64
+#: Most type chains :func:`find_type_chains` returns.  Each one costs a few hundred bytes of Python objects, and a
+#: crafted data section of 8-byte ``|a.b.c|`` strings would otherwise hold one for every 8 bytes it has.
+MAX_TYPE_CHAINS = 200_000
+#: Most type information records :func:`find_type_infos` returns.
+MAX_TYPE_INFOS = 200_000
 
 _HASH = re.compile(r"^(?:[A-Za-z0-8]|9[abc]){20,24}$")
 _IDENT = r"[A-Za-z\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*"
@@ -208,12 +213,14 @@ def _cstrings(image: MemoryImage, cancelled: Cancelled):
                 continue
 
 
-def find_type_chains(image: MemoryImage, cancelled: Cancelled = None) -> List[RttiName]:
-    """The Nim 1.6 ``|...|`` type chains in the data regions of ``image``.
+def find_type_chains(image: MemoryImage, cancelled: Cancelled = None,
+                     max_chains: int = MAX_TYPE_CHAINS) -> List[RttiName]:
+    """The Nim 1.6 ``|...|`` type chains in the data regions of ``image``, at most ``max_chains`` of them.
 
     The chain must be a whole C string.  Its last type is ``RootObj`` or the
     qualified (or hashed) root of the hierarchy; a chain of one type (an
-    object without a base) must be qualified.
+    object without a base) must be qualified.  The limit counts the chains of
+    all regions together.
     """
     found: List[RttiName] = []
     for address, text in _cstrings(image, cancelled):
@@ -227,6 +234,8 @@ def find_type_chains(image: MemoryImage, cancelled: Cancelled = None) -> List[Rt
         if not (root.name == "RootObj" and len(chain) > 1 or root.module or root.hashed):
             continue
         found.append(RttiName(address, text, chain, KIND_CHAIN))
+        if len(found) >= max_chains:
+            return found
     return found
 
 
@@ -257,7 +266,8 @@ def _code_or_null(image: MemoryImage, value: int) -> bool:
     return value == 0 or image.is_code(value) or not image.code_ranges
 
 
-def find_type_infos(image: MemoryImage, cancelled: Cancelled = None, max_infos: int = 200_000) -> List[TypeInfo]:
+def find_type_infos(image: MemoryImage, cancelled: Cancelled = None,
+                    max_infos: int = MAX_TYPE_INFOS) -> List[TypeInfo]:
     """Statically initialised ``TNimTypeV2`` structures with a type name (Nim 2, ``-d:nimTypeNames``).
 
     Every aligned word that points at a type name is taken as the ``name``

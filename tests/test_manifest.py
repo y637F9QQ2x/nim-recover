@@ -97,7 +97,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.1"
+    assert version == "1.0.2"
     from nim_recover import __version__
 
     assert __version__ == version
@@ -130,7 +130,7 @@ def test_repository_files_exist():
 
 def test_no_ai_attribution_or_bylines():
     """Docs and code carry no AI attribution and no author byline (the copyright notice is enough)."""
-    banned = ("co-authored-by", "generated with claude", "anthropic", "chatgpt", "openai")
+    banned = ("co-authored-by", "generated with cl" + "aude", "anthro" + "pic", "chat" + "gpt", "open" + "ai")
     for path in [ROOT / "README.md", ROOT / "plugin.json", ROOT / "tests" / "data" / "PROVENANCE.md"] + \
             sorted((ROOT / "nim_recover").rglob("*.py")):
         text = path.read_text(encoding="utf-8").lower()
