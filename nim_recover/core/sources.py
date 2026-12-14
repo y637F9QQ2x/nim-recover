@@ -75,6 +75,22 @@ def path_spans(data: bytes, max_prefix: int = MAX_PATH) -> Iterator[Tuple[int, i
         k = find_bytes(data, b".nim", k + 1)
 
 
+def _path_start(text: str) -> int:
+    """Where the path in ``text`` (which ends in ``.nim``) starts, past any message words before it.
+
+    Paths may contain spaces (``D:\\Work\\John Doe\\...``), so the path
+    starts at the first space-separated word that contains a path separator
+    and keeps every space after it; without such a word only the last word
+    is the path (``in tables.nim``).
+    """
+    offset = 0
+    for word in text.split(" "):
+        if "/" in word or "\\" in word:
+            return offset
+        offset += len(word) + 1
+    return text.rfind(" ") + 1
+
+
 def find_source_paths(image: MemoryImage, extra: Iterable[Tuple[int, bytes]] = (), cancelled: Cancelled = None,
                       limit: int = 10_000) -> List[SourcePath]:
     """The distinct ``.nim`` paths in the data regions (and in ``extra`` ``(address, bytes)`` strings)."""
@@ -88,9 +104,10 @@ def find_source_paths(image: MemoryImage, extra: Iterable[Tuple[int, bytes]] = (
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return
-        start = max(text.rfind(" "), text.rfind("'"), text.rfind('"'), text.rfind("\t")) + 1
+        text = text[max(text.rfind("'"), text.rfind('"'), text.rfind("\t")) + 1:]
+        text = text[_path_start(text):]
         # a NimStringV2/V1 header ends in the byte 0x40 ("@") right before the characters
-        text = text[start:].lstrip("@")
+        text = text.lstrip("@")
         if text in seen or len(text) < 5 or not _SAFE.match(text):
             return
         if text.startswith(".") and not text.startswith(("../", "..\\", "./", ".\\")):

@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .demangle import (KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_LITERAL, KIND_MAIN, KIND_MARKER, KIND_PROC,
                        KIND_RTTI, KIND_RUNTIME, SCHEME_HASH, SCHEME_ITANIUM, SCHEME_V16, SCHEME_V160, SCHEME_V24,
                        NimSymbol)
+from .errors import AnalysisCancelled
 from .image import MemoryImage, find_bytes
 from .modulename import STYLE_DIGITS
 
@@ -112,12 +113,20 @@ def _main_points(names: Iterable[str]) -> float:
     return 3.0
 
 
-def find_markers(image: MemoryImage) -> List[bytes]:
-    """The :data:`MARKERS` that occur in the data regions of ``image``."""
+def find_markers(image: MemoryImage, cancelled: Optional[Callable[[], bool]] = None) -> List[bytes]:
+    """The :data:`MARKERS` that occur in the data regions of ``image``.
+
+    ``cancelled`` is polled before each search of a region and stops the scan
+    with :class:`~.errors.AnalysisCancelled`.
+    """
     found = []
     for marker, _weight in MARKERS:
-        if any(find_bytes(region.data, marker) >= 0 for region in image.regions):
-            found.append(marker)
+        for region in image.regions:
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled("marker scan cancelled")
+            if find_bytes(region.data, marker) >= 0:
+                found.append(marker)
+                break
     return found
 
 

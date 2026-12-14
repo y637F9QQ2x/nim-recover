@@ -48,3 +48,16 @@ def test_cancel():
     blob = b"abc.nim\0" * 20000
     with pytest.raises(AnalysisCancelled):
         find_source_paths(MemoryImage([Region(0, blob)]), cancelled=lambda: True)
+
+
+def test_paths_with_spaces_are_kept_whole():
+    data = b"\0D:\\Users\\John Doe\\proj\\main.nim\0/work/jane doe/src/app.nim\0failed in /opt/my app/x.nim(3)\0"
+    found = find_source_paths(MemoryImage.from_bytes(data, 0x1000))
+    assert [(s.address, s.path) for s in found] == [
+        (0x1001, "D:\\Users\\John Doe\\proj\\main.nim"),
+        (0x1001 + 32, "/work/jane doe/src/app.nim"),
+        (0x1001 + 32 + 27 + 10, "/opt/my app/x.nim"),
+    ]
+    # message words without a path separator before a bare file name are still cut off
+    bare = find_source_paths(MemoryImage.from_bytes(b"\0error in tables.nim\0", 0x1000))
+    assert [(s.address, s.path) for s in bare] == [(0x100a, "tables.nim")]

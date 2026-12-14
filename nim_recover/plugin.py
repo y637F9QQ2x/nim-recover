@@ -238,6 +238,9 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
         if not busy:
             _RUNNING.add(key)
     if busy:
+        if getattr(task, "quiet", False):  # the automatic run: no message box from an event callback
+            adapter.log("info", f"{MENU} is already running on {_file_name(bv)}; the automatic run is skipped")
+            return None
         _notify(f"{MENU} is already running on {_file_name(bv)}. Wait for it to finish (or cancel it in the "
                 "status bar) and try again.", level="warn")
         return None
@@ -400,9 +403,14 @@ class ExportTask(_Task):
         analysis = self._analysis(self.options)
         data = export(analysis, cancelled=self._cancelled)
         data["file"] = _file_name(self.bv)
+        blocks = self._encode(data)
+        del data
         target = Path(self.path)
         try:
-            target.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            with target.open("w", encoding="utf-8") as stream:  # the file is touched only once encoding finished
+                for block in blocks:
+                    stream.write(block)
+                stream.write("\n")
         except OSError as exc:
             _notify(f"Could not write {target}: {exc}", level="error")
             return
@@ -410,6 +418,31 @@ class ExportTask(_Task):
                 f"{len(analysis.strings.strings) if analysis.strings else 0} string literals of "
                 f"{_file_name(self.bv)} to {target}.")
         self.completed = True
+
+    _BLOCK_CHARS = 1 << 20
+
+    def _encode(self, data: dict) -> list:
+        """``json.dumps(data, indent=1, ensure_ascii=False)`` as a list of blocks of about 1 MiB characters.
+
+        The text is built once (no concatenated or encoded copy of the whole
+        document), and cancellation is polled while it is built.
+        """
+        encoder = json.JSONEncoder(indent=1, ensure_ascii=False)
+        blocks = []
+        pending = []
+        size = 0
+        for count, chunk in enumerate(encoder.iterencode(data)):
+            pending.append(chunk)
+            size += len(chunk)
+            if size >= self._BLOCK_CHARS or count & 0xFFFF == 0xFFFF:
+                if self._cancelled():
+                    raise AnalysisCancelled("export cancelled")
+                if size >= self._BLOCK_CHARS:
+                    blocks.append("".join(pending))
+                    pending = []
+                    size = 0
+        blocks.append("".join(pending))
+        return blocks
 
 
 # --------------------------------------------------------------------------- commands

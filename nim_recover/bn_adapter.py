@@ -14,7 +14,8 @@ from .core.demangle import KIND_RTTI
 from .core.errors import AnalysisCancelled
 from .core.image import MemoryImage, Region
 from .core.recover import ROOT_LABEL, RUNTIME_LABEL, Entry, NimAnalysis, SymbolInput
-from .core.report import function_names, metadata_summary, read_state, rtti_label, sanitize_name, string_label
+from .core.report import (function_names, merge_state, metadata_summary, read_state, rtti_label, sanitize_name,
+                          string_label)
 from .core.strings import KIND_V1, NimString
 
 __all__ = [
@@ -260,7 +261,8 @@ def type_info_layout(analysis: NimAnalysis) -> str:
     if analysis.type_infos:
         return "2-names"
     version = analysis.hints.nim_version or analysis.hints.version_range
-    if version.startswith(("2", ">= 2")):
+    if version.startswith(("2", ">= 2")) or version.endswith(" - 2.0"):
+        # "1.6.20 - 2.0" without type chains: Nim 1.6 ARC/ORC builds carry |...| chains, so this is Nim 2.0
         return "2"
     if version.startswith("1.6"):
         return "1.6"
@@ -469,7 +471,9 @@ class _DataWriter:
         """Name ``addr`` unless a user symbol or a meaningful symbol of the binary is there."""
         current = self.bv.get_symbol_at(addr)
         if current is not None:
-            current_name = current.name or ""
+            current_name = current.name or ""  # the raw name: Mach-O and 32-bit Windows add a leading "_"
+            if current_name.startswith("_"):
+                current_name = current_name[1:]
             if not getattr(current, "auto", False) or not current_name.startswith(_REPLACEABLE_DATA_PREFIXES):
                 return False
         raw = getattr(current, "raw_name", None) if current is not None else None
@@ -618,7 +622,8 @@ def apply_analysis(bv, analysis: NimAnalysis, options: ApplyOptions, *, progress
             log("warn", "cancelled while grouping functions; the components made so far are kept")
             return summary
     try:
-        bv.store_metadata(METADATA_KEY, metadata_summary(analysis))
+        # a single-step command decodes only some parts: keep what an earlier run stored for the others
+        bv.store_metadata(METADATA_KEY, merge_state(load_state(bv), metadata_summary(analysis)))
     except Exception as exc:
         log("debug", f"could not store metadata: {exc}")
     return summary
@@ -723,13 +728,26 @@ def group_components(bv, analysis: NimAnalysis, summary: ApplySummary, *, progre
         return
     root = _root(bv, summary)
     cache: Dict[Tuple[str, ...], object] = {(COMPONENT_ROOT,): root}
+    # parent path -> {child name: child}, read from the view once per parent so that creating the Nth sibling
+    # does not rescan the N - 1 earlier ones
+    children: Dict[Tuple[str, ...], Dict[str, object]] = {}
 
     def component(path: Tuple[str, ...]):
         if path in cache:
             return cache[path]
-        parent = component(path[:-1])
-        cache[path] = _child(bv, parent, path[-1], summary)
-        return cache[path]
+        parent_path = path[:-1]
+        parent = component(parent_path)
+        known = children.get(parent_path)
+        if known is None:
+            known = children[parent_path] = {}
+            for child in list(getattr(parent, "components", None) or []):
+                known.setdefault(child.name, child)  # the first one, as _child picks
+        found = known.get(path[-1])
+        if found is None:
+            found = known[path[-1]] = bv.create_component(path[-1], parent)
+            summary.components_created += 1
+        cache[path] = found
+        return found
 
     work: List[Tuple[Tuple[str, ...], int]] = []
     for module in analysis.modules:

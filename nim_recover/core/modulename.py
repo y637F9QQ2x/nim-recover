@@ -53,7 +53,7 @@ CATEGORY_NIMBLE = "nimble"
 #: Longest encoded module name the decoders accept.
 MAX_ENCODED = 1024
 
-_UNIQUE_RE = re.compile(r"^[a-zZO0-9]+$")
+_UNIQUE_RE = re.compile(r"^[a-zZO0-9]+\Z")  # \Z: "$" would also accept a trailing newline
 #: Top-level directories of the Nim standard library (``lib/``).
 STDLIB_DIRS = frozenset({"system", "pure", "std", "core", "impure", "wrappers", "windows", "posix", "js",
                          "deprecated", "packages", "experimental", "arch", "genode", "nintendoswitch"})
@@ -239,6 +239,8 @@ def decode_unique_digits(text: str) -> str:
             j = i
             while j < len(text) and text[j].isdigit():
                 j += 1
+            if j == i:  # no progress: a character is_unique_name should have rejected
+                raise ParseError(f"not a unique module name: {text[:40]!r}")
             run = text[i:j]
             prev = parts[-1][-1:] if parts else ""
             nxt = text[j:j + 1]
@@ -322,6 +324,9 @@ _WORDS_BY_INITIAL: Mapping[str, Tuple[str, ...]] = MappingProxyType({
 })
 _HEXDIGITS = "0123456789ABCDEF"
 _BEAM = 96
+#: Longest decoded path component (the file-name limit of common file systems); it also bounds the cost of
+#: copying the current component for every partial reading.
+_MAX_COMPONENT = 255
 #: An unescaped "@" in a valid path always starts an escape, mostly the "@s" separator: a small bonus, so
 #: that "ats" reads as a separator unless that leaves implausible components.
 _AT_COST = -0.4
@@ -430,10 +435,14 @@ def _advance(state: _State, char: str, token_cost: float, following: str = "") -
             cost += 3.6
         else:
             cost += 0.4
+        if len(state.current) >= _MAX_COMPONENT:
+            return None
         return _State(2, state.prefix, False, state.done, state.current + _ESCAPES[char], cost)
     if char == "@":
         # an unescaped "@" always starts an escape (mostly the "@s" separator)
         return _State(2, state.prefix, True, state.done, state.current, state.cost + _AT_COST)
+    if len(state.current) >= _MAX_COMPONENT:
+        return None
     if token_cost == _WORD_COST:
         token_cost = _word_cost(state, char, following)
     return _State(2, state.prefix, False, state.done, state.current + char, state.cost + token_cost)
@@ -482,9 +491,11 @@ def decode_init_path(mangled: str) -> Tuple[str, str]:
     states[0][start.key()] = start
     for pos in range(len(body)):
         bucket = states[pos]
+        states[pos] = {}  # a processed bucket is never read again: free its readings
         if not bucket:
             continue
         kept = sorted(bucket.values(), key=lambda s: s.cost)[:_BEAM]
+        del bucket
         for state in kept:
             for end, char, token_cost in _tokens(body, pos):
                 nxt = _advance(state, char, token_cost, body[end:end + 1])

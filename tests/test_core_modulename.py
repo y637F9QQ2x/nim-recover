@@ -223,3 +223,34 @@ def test_module_path_is_hashable_and_frozen():
     assert m == ModulePath("x", CATEGORY_PROJECT, "x", "x") and hash(m)
     with pytest.raises(Exception):
         m.path = "y"  # type: ignore[misc]
+
+
+def test_init_path_decoding_is_bounded_on_a_crafted_long_component():
+    import tracemalloc
+
+    crafted = ("atm" + "eqltgt" * 400)[:2040] + "_"
+    tracemalloc.start()
+    try:
+        with pytest.raises(ParseError):  # a 1000-character path component is no file name
+            decode_init_path(crafted)
+        separated = ("atm" + ("eqltgt" * 41 + "ats") * 10)[:2040] + "_"
+        prefix, path = decode_init_path(separated)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert prefix == "@m" and path.count("/") >= 5
+    assert peak < 32 << 20  # every reading used to be kept for every position (hundreds of MB)
+
+
+def test_unique_names_reject_a_trailing_newline(monkeypatch):
+    from nim_recover.core import modulename
+
+    # checked first: before the fix the decoders looped forever on this input
+    assert not modulename.is_unique_name("abc\n")
+    for decode in (modulename.decode_unique_digits, modulename.decode_unique):
+        with pytest.raises(ParseError):
+            decode("abc\n")
+    # the digit-run reader never stalls, even if the validation were bypassed
+    monkeypatch.setattr(modulename, "is_unique_name", lambda text: True)
+    with pytest.raises(ParseError):
+        modulename.decode_unique_digits("ab!c")

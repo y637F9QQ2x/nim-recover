@@ -208,3 +208,52 @@ def test_code_spans_with_backticks():
     from nim_recover.core.report import _code
     assert _code("a_b") == "`a_b`" and _code("a`b") == "``a`b``" and _code("``x") == "``` ``x ```"
     assert _code("tab\there") == "`tab?here`"
+
+
+def _letters(i):
+    out = ""
+    for _ in range(3):
+        out += chr(ord("a") + i % 26)
+        i //= 26
+    return out
+
+
+def test_reports_cap_nti_symbols_and_modules():
+    from nim_recover.core.report import MAX_REPORT_MODULES
+
+    nti = [SymbolInput(0x10000 + 16 * i, f"NTIfoo{i}__" + "a" * 20 + "_", False) for i in range(MAX_REPORT_TYPES + 50)]
+    procs = [SymbolInput(0x80000 + 16 * i, f"greet__m{_letters(i)}_u1", True) for i in range(MAX_REPORT_MODULES + 40)]
+    analysis = analyze(MemoryImage.from_bytes(b"\0" * 64, 0x1000), nti + procs, RecoverOptions(strings=False))
+    assert len(analysis.modules) > MAX_REPORT_MODULES
+    md = markdown_report(analysis, "t")
+    assert md.count("refc NTI symbol |") == MAX_REPORT_TYPES
+    assert "50 more type names are in the export." in md
+    extra = len(analysis.modules) - MAX_REPORT_MODULES
+    assert f"{extra} more modules are in the export." in md
+    text = plaintext_report(analysis, "t")
+    assert f"{extra} more modules are in the export." in text
+    assert len(text.splitlines()) < 2 * MAX_REPORT_MODULES
+
+
+def test_read_state_defaults_an_oversized_or_infinite_score():
+    huge = json.loads('{"format": "%s", "version": 1, "score": 1%s, "symbols": 4}' % (METADATA_FORMAT, "0" * 400))
+    state = read_state(huge)
+    assert state is not None and state["score"] == 0.0 and state["symbols"] == 4
+    state = read_state({"format": METADATA_FORMAT, "version": 1, "score": float("inf")})
+    assert state is not None and state["score"] == 0.0
+
+
+def test_merge_state_keeps_the_parts_only_an_earlier_run_decoded():
+    from nim_recover.core.report import merge_state
+
+    previous = {"format": METADATA_FORMAT, "version": 1, "symbols": 9, "modules": 3, "strings": 4,
+                "type_chains": 2, "is_nim": True, "version_range": "2.0", "decoded": ["rtti", "strings", "symbols"]}
+    current = {"format": METADATA_FORMAT, "version": 1, "symbols": 0, "modules": 0, "strings": 6,
+               "type_chains": 5, "is_nim": False, "version_range": "", "decoded": ["rtti", "strings"]}
+    merged = merge_state(previous, current)
+    assert merged["symbols"] == 9 and merged["modules"] == 3 and merged["is_nim"] is True
+    assert merged["version_range"] == "2.0" and merged["strings"] == 6 and merged["type_chains"] == 5
+    assert merged["decoded"] == ["rtti", "strings", "symbols"]
+    assert merge_state(None, current) is current
+    fresh = merge_state({"decoded": ["strings"], "strings": 1}, dict(current, decoded=["strings", "symbols"]))
+    assert fresh["strings"] == 6 and fresh["decoded"] == ["strings", "symbols"]

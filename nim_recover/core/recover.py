@@ -145,9 +145,13 @@ def _check(cancelled: Cancelled) -> None:
 def _demangle_all(symbols: Sequence[SymbolInput], style: Optional[str], allow_160: bool,
                   cancelled: Cancelled) -> List[Tuple[SymbolInput, NimSymbol]]:
     found: List[Tuple[SymbolInput, NimSymbol]] = []
+    memo: Dict[str, Optional[NimSymbol]] = {}  # repeated names (crafted or not) are decoded once
     for item in symbols:
         _check(cancelled)  # a crafted symbol can take a large fraction of a second to decode
-        result = demangle(item.name, style=style, allow_160=allow_160)
+        if item.name in memo:
+            result = memo[item.name]
+        else:
+            result = memo[item.name] = demangle(item.name, style=style, allow_160=allow_160)
         if result is not None:
             found.append((item, result))
     return found
@@ -357,7 +361,7 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
     if options.strings or options.rtti:
         sources = find_source_paths(image, cancelled=cancelled)
     _check(cancelled)
-    markers = find_markers(image)
+    markers = find_markers(image, cancelled)
     symbols_found = [e.symbol for e in entries]
     # only literals that are text (or referenced) count: the layout also matches binary data of other programs
     plausible = scan.plausible() if scan is not None else 0

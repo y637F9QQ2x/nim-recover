@@ -341,25 +341,31 @@ def _resolve_overlaps(image: MemoryImage, spans: List[_Span], header_size: int,
     return kept, state.exhausted
 
 
-def _find_refs(image: MemoryImage, payloads: Dict[int, int], cancelled: Cancelled) -> Dict[int, List[int]]:
+def _find_refs(image: MemoryImage, payloads: Dict[int, int], cancelled: Cancelled,
+               limit: int) -> Tuple[Dict[int, List[int]], bool]:
     """``payload address -> [addresses of NimStringV2 {len, p} constants]`` found in the data regions.
 
-    ``payloads`` maps the address of each payload to its length.
+    ``payloads`` maps the address of each payload to its length.  At most
+    ``limit`` constants are collected; the flag is set when that cap was hit.
     """
     refs: Dict[int, List[int]] = {}
     if not payloads:
-        return refs
+        return refs, False
     p = image.ptrsize
     targets: Set[int] = set(payloads)
+    count = 0
     for region in image.regions:
         words = image.words(region)
         base = region.start + (-region.start) % p
         for index, value in enumerate(words):
             if value in targets and index > 0 and words[index - 1] == payloads[value]:
+                if count >= limit:
+                    return refs, True
                 refs.setdefault(value, []).append(base + (index - 1) * p)
+                count += 1
             if index & 0x3FFFF == 0 and index and cancelled is not None and cancelled():
                 raise AnalysisCancelled("string scan cancelled")
-    return refs
+    return refs, False
 
 
 def scan_strings(image: MemoryImage, *, kind: Optional[str] = None, max_length: int = MAX_LITERAL,
@@ -376,7 +382,8 @@ def scan_strings(image: MemoryImage, *, kind: Optional[str] = None, max_length: 
 
     The scan collects at most ``min(MAX_CANDIDATES, 4 * max_strings + 4096)``
     header words and resolves overlapping literals before it reads any
-    characters; ``truncated`` is set when one of its caps was reached.
+    characters, and links at most as many ``NimStringV2`` constants;
+    ``truncated`` is set when one of its caps was reached.
     """
     if max_length < 0 or max_strings < 0 or min_length < 0:
         raise LimitError("limits must not be negative")
@@ -416,7 +423,8 @@ def scan_strings(image: MemoryImage, *, kind: Optional[str] = None, max_length: 
     if kind == KIND_V2:
         if progress is not None:
             progress("Linking NimStringV2 constants to their payloads")
-        refs = _find_refs(image, dict(kept), cancelled)
+        refs, refs_full = _find_refs(image, dict(kept), cancelled, limit)
+        truncated = truncated or refs_full
     result: List[NimString] = []
     all_refs: List[NimStringRef] = []
     for index, (address, length) in enumerate(kept):

@@ -13,8 +13,8 @@ from .rtti import RttiName, TypeInfo
 from .strings import KIND_V1, KIND_V2, NimString, StringScan, describe_value
 
 __all__ = [
-    "MAX_NAME", "MAX_REPORT_STRINGS", "MAX_REPORT_TYPES", "METADATA_FORMAT", "METADATA_VERSION", "export",
-    "function_names", "markdown_report", "metadata_summary", "plaintext_report", "read_state", "rtti_label",
+    "MAX_NAME", "MAX_REPORT_MODULES", "MAX_REPORT_STRINGS", "MAX_REPORT_TYPES", "METADATA_FORMAT", "METADATA_VERSION", "export",
+    "function_names", "markdown_report", "merge_state", "metadata_summary", "plaintext_report", "read_state", "rtti_label",
     "sanitize_name", "string_label",
 ]
 
@@ -27,8 +27,11 @@ METADATA_FORMAT = "nim-recover-state"
 METADATA_VERSION = 1
 #: String literals listed in a report (the export has all of them).
 MAX_REPORT_STRINGS = 300
-#: Type chains and named type information records listed in a report (the export has all of them).
+#: Type chains, named type information records and named NTI symbols listed in a report (the export has all
+#: of them).
 MAX_REPORT_TYPES = 300
+#: Modules listed in a report (the export has all of them).
+MAX_REPORT_MODULES = 500
 _LABEL_CHARS = 40
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SLUG = re.compile(r"[^A-Za-z0-9]+")
@@ -162,16 +165,20 @@ def markdown_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[s
     if analysis.modules:
         out += ["", "## Modules", "", "| Category | Module | Package | Path | Functions / init |",
                 "|---|---|---|---|---:|"]
-        out += ["| " + " | ".join(_md(c) for c in row) + " |" for row in _module_rows(analysis)]
+        modules = _module_rows(analysis)
+        out += ["| " + " | ".join(_md(c) for c in row) + " |" for row in modules[:MAX_REPORT_MODULES]]
+        if len(modules) > MAX_REPORT_MODULES:
+            out += ["", f"{len(modules) - MAX_REPORT_MODULES} more modules are in the export."]
     types = list(analysis.chains) + [info.name for info in analysis.type_infos]
-    if types or _nti_names(analysis):
+    nti = _nti_names(analysis)
+    if types or nti:
         out += ["", "## Type information", "", "| Address | Type | Inheritance |", "|---|---|---|"]
         for name in types[:MAX_REPORT_TYPES]:
             out.append(f"| {name.address:#x} | {_md(name.type.qualified)} | {_md(_chain_text(name))} |")
-        for entry in _nti_names(analysis):
+        for entry in nti[:max(0, MAX_REPORT_TYPES - len(types))]:
             out.append(f"| {entry.address:#x} | {_md(entry.symbol.type_name)} | refc NTI symbol |")
-        if len(types) > MAX_REPORT_TYPES:
-            out += ["", f"{len(types) - MAX_REPORT_TYPES} more type names are in the export."]
+        if len(types) + len(nti) > MAX_REPORT_TYPES:
+            out += ["", f"{len(types) + len(nti) - MAX_REPORT_TYPES} more type names are in the export."]
     if analysis.sources:
         out += ["", "## Source paths", ""]
         out += [f"- {_code(s.path)}" + (f" (Nim {_md(s.nim_version)})" if s.nim_version else "")
@@ -200,7 +207,10 @@ def plaintext_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[
         out += ["", "Warnings:"] + [f"  - {w}" for w in analysis.warnings]
     if analysis.modules:
         out += ["", "Modules (category, module, package, path, functions / init):"]
-        out += ["  " + "  ".join(row) for row in _module_rows(analysis)]
+        modules = _module_rows(analysis)
+        out += ["  " + "  ".join(row) for row in modules[:MAX_REPORT_MODULES]]
+        if len(modules) > MAX_REPORT_MODULES:
+            out.append(f"  {len(modules) - MAX_REPORT_MODULES} more modules are in the export.")
     types = list(analysis.chains) + [info.name for info in analysis.type_infos]
     if types:
         out += ["", "Type information:"] + [f"  {n.address:#x}  {_chain_text(n)}" for n in types[:MAX_REPORT_TYPES]]
@@ -308,6 +318,35 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
     }
 
 
+#: The summary fields each analysis part fills; the detection and build hints rest mostly on the symbols.
+_PART_FIELDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("symbols", ("symbols", "modules", "is_nim", "score", "nim_version", "version_range", "memory", "backend")),
+    ("strings", ("strings", "string_kind")),
+    ("rtti", ("type_chains", "type_infos")),
+)
+
+
+def merge_state(previous: Optional[Dict[str, object]], current: Dict[str, object]) -> Dict[str, object]:
+    """``current`` (a :func:`metadata_summary`) completed with the parts only ``previous`` decoded.
+
+    A single-step command analyses only some parts; storing its summary as
+    is would drop what an earlier run of the other parts found.
+    ``previous`` is a summary read back with :func:`read_state` (or ``None``).
+    """
+    if not previous:
+        return current
+    done = {p for p in current.get("decoded", ()) if isinstance(p, str)}  # type: ignore[union-attr]
+    before = {p for p in previous.get("decoded", ()) if isinstance(p, str)}  # type: ignore[union-attr]
+    merged = dict(current)
+    for part, fields in _PART_FIELDS:
+        if part in before and part not in done:
+            for field in fields:
+                if field in previous:
+                    merged[field] = previous[field]
+    merged["decoded"] = sorted(done | before)
+    return merged
+
+
 #: The fields of :func:`metadata_summary` (besides ``format`` and ``version``), their types and defaults (a list
 #: field defaults to an empty list).
 _STATE_FIELDS: Tuple[Tuple[str, type, object], ...] = (
@@ -321,8 +360,13 @@ def _state_field(value: object, kind: type, default: object) -> object:
     if kind is bool:
         return value if isinstance(value, bool) else default
     if kind is float:
-        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and value == value  # not NaN
-        return float(value) if ok else default  # type: ignore[arg-type]
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return default
+        try:
+            number = float(value)
+        except OverflowError:  # an integer too large for a float
+            return default
+        return number if number - number == 0 else default  # not NaN or infinite
     if kind is int:
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
     if kind is list:

@@ -185,3 +185,19 @@ def test_binary_matches_of_the_literal_layout_are_no_evidence():
     analysis = analyze(MemoryImage([Region(0x1000, text + b"value out of range\0")]))
     assert analysis.strings.plausible() == 25 and analysis.is_nim
     assert analysis.hints.memory.startswith("ARC/ORC")
+
+
+def test_repeated_symbol_names_are_demangled_once(monkeypatch):
+    from nim_recover.core import recover
+
+    calls = []
+    real = recover.demangle
+
+    def counting(name, **kwargs):
+        calls.append(name)
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(recover, "demangle", counting)
+    symbols = [SymbolInput(0x1000 + 16 * i, "greet__main_u5", True) for i in range(50)]
+    found = recover._demangle_all(symbols, None, False, None)
+    assert len(found) == 50 and calls == ["greet__main_u5"]

@@ -98,3 +98,29 @@ def test_entry_points_need_a_nim_name_or_a_family():
 
 def test_scoped_cpp_entry_points_are_no_evidence():
     assert detect([s for s in _symbols("_ZN3app7PreMainEv", "?PreMain@App@@QEAAXXZ") if s]).score == 0.0
+
+
+def test_find_markers_polls_cancellation(monkeypatch):
+    import pytest
+
+    from nim_recover.core import recover
+    from nim_recover.core.errors import AnalysisCancelled
+
+    image = MemoryImage([Region(0, b"x" * 64), Region(0x1000, b"OverflowDefect\0")])
+    polls = []
+
+    def cancel_on_third():
+        polls.append(1)
+        return len(polls) >= 3
+
+    with pytest.raises(AnalysisCancelled):
+        find_markers(image, cancel_on_third)
+    assert len(polls) == 3
+    assert find_markers(image, lambda: False) == find_markers(image)
+    # analyze hands its cancellation callback to the marker scan
+    seen = []
+    real = recover.find_markers
+    monkeypatch.setattr(recover, "find_markers", lambda img, cancelled=None: seen.append(cancelled) or real(img))
+    flag = lambda: False  # noqa: E731
+    recover.analyze(image, [], recover.RecoverOptions(strings=False), cancelled=flag)
+    assert seen == [flag]

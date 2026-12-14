@@ -615,3 +615,51 @@ def test_string_tables_are_bounded_and_forgotten():
     for bv in views:
         adapter.forget_strings(bv)
     assert adapter.table_for(views[0]) is None and 0x1000 not in adapter._ALL_ADDRESSES
+
+
+def test_group_components_reads_each_parent_once(monkeypatch):
+    bv = nf.view("nim2.4.2-orc-c-linux64")
+    analysis = _analyze(bv)
+    reads = []
+    original = bn.Component.components
+
+    def counting(self):
+        reads.append(self.name)
+        return original.fget(self)
+
+    monkeypatch.setattr(bn.Component, "components", property(counting))
+    summary = adapter.ApplySummary()
+    adapter.group_components(bv, analysis, summary)
+    paths = {m.component for m in analysis.modules} | {(adapter.COMPONENT_ROOT, adapter.RUNTIME_LABEL)}
+    parents = {path[:i] for path in paths for i in range(1, len(path))}
+    assert summary.components_created > len(parents) + 1
+    # one read of the view root, then one per parent: creating a sibling no longer rescans the earlier ones
+    assert len(reads) <= len(parents) + 1
+    again = adapter.ApplySummary()
+    adapter.group_components(bv, analysis, again)
+    assert again.components_created == 0 and again.functions_grouped == 0
+
+
+def test_type_info_layout_of_an_unversioned_nim_2_0_build():
+    import dataclasses
+
+    analysis = _analyze(nf.view("nim2.0.16-orc-c-linux64"))
+    assert not analysis.chains and not analysis.type_infos
+    # a distro or source install: the standard library path names no version, so only the range is known
+    hints = dataclasses.replace(analysis.hints, nim_version=None, version_range="1.6.20 - 2.0")
+    assert adapter.type_info_layout(dataclasses.replace(analysis, hints=hints)) == "2"
+    hints = dataclasses.replace(analysis.hints, nim_version="1.6.20", version_range="1.6.20 - 2.0")
+    assert adapter.type_info_layout(dataclasses.replace(analysis, hints=hints)) == "1.6"
+
+
+def test_literal_labels_replace_underscore_prefixed_raw_names():
+    # Mach-O and 32-bit Windows symbols carry a leading "_" in the raw name Symbol.name returns
+    bv = nf.view("nim2.2.10-orc-c-linux64")
+    analysis = _analyze(bv)
+    first, second = analysis.strings.strings[0], analysis.strings.strings[1]
+    bv.define_auto_symbol(bn.auto_symbol(bn.SymbolType.DataSymbol, first.address, "_TM__abc_3"))
+    bv.define_auto_symbol(bn.auto_symbol(bn.SymbolType.DataSymbol, second.address, "_meaningful"))
+    adapter.apply_analysis(bv, analysis, adapter.ApplyOptions(rename_functions=False, components=False, rtti=False))
+    assert bv.get_symbol_at(first.address).full_name.startswith("nimstr_")
+    assert bv.get_symbol_at(first.address).raw_name == "_TM__abc_3"
+    assert bv.get_symbol_at(second.address).name == "_meaningful"

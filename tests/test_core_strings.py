@@ -210,3 +210,17 @@ def test_plausible_literals_are_text_or_referenced():
     pair = (3).to_bytes(8, "little") + (0x1000).to_bytes(8, "little")    # a NimStringV2 constant pointing at it
     scan = scan_strings(_image(payload + pair))
     assert scan.refs and scan.plausible() == 1
+
+
+def test_v2_constant_links_are_capped_and_marked_truncated():
+    # One payload followed by more {len, p} constants than the link cap allows.
+    base = 0x100000
+    pairs = 5000
+    blob = v2("hello") + struct.pack("<QQ", 5, base) * pairs
+    scan = scan_strings(_image(blob, base=base), kind=KIND_V2, max_strings=10)
+    assert [s.value for s in scan.strings] == [b"hello"]
+    assert len(scan.refs) == 4 * 10 + 4096 < pairs
+    assert scan.truncated
+    # Below the cap every constant is still linked and nothing is truncated.
+    small = scan_strings(_image(v2("hello") + struct.pack("<QQ", 5, base) * 100, base=base), kind=KIND_V2)
+    assert len(small.refs) == 100 and not small.truncated

@@ -449,3 +449,62 @@ def test_register_handles_recognizer_failures(monkeypatch):
     plugin.register()
     assert any("could not be registered" in t for level, t, _g in bn.LOG if level == "warn")
     assert len(bn.PluginCommand.registered) == len(plugin.COMMANDS)
+
+
+def test_export_text_is_unchanged_and_encoding_polls_cancellation(view, tmp_path, monkeypatch):
+    plugin.show_report_command(view)            # cache the analysis
+    monkeypatch.setattr(plugin.ExportTask, "_BLOCK_CHARS", 64)
+    target = tmp_path / "out.json"
+    task = plugin.ExportTask(view, str(target))
+    plugin._launch(view, task)
+    assert task.completed
+    data = plugin.export(task._analysis(task.options))
+    data["file"] = "agent.bin"
+    with target.open(encoding="utf-8", newline="") as stream:
+        written = stream.read()
+    with (tmp_path / "ref.json").open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+    with (tmp_path / "ref.json").open(encoding="utf-8", newline="") as stream:
+        assert written == stream.read()
+
+    # a cancel after the analysis was exported stops the encoding and leaves no file
+    real = plugin.export
+    late = tmp_path / "late.json"
+    task = plugin.ExportTask(view, str(late))
+
+    def export_then_cancel(analysis, cancelled=None):
+        result = real(analysis, cancelled=cancelled)
+        task.cancel()
+        return result
+
+    monkeypatch.setattr(plugin, "export", export_then_cancel)
+    plugin._launch(view, task)
+    assert not task.completed and not late.exists() and not plugin._RUNNING
+
+
+def test_busy_view_skips_the_automatic_run_without_a_message_box(view):
+    _register_settings(autoRun=True, showReport=False)
+    bn.STATE["ui"] = True
+    plugin._RUNNING.add(plugin._view_key(view))
+    plugin._on_initial_analysis(view)
+    assert bn.MESSAGES == [] and view.mutations == []
+    assert any("automatic run is skipped" in t for _level, t, _g in bn.LOG)
+    plugin._RUNNING.clear()
+    assert plugin.recover_all(view) is not None   # a command started by the user still reports a busy view
+    plugin._RUNNING.add(plugin._view_key(view))
+    assert plugin.recover_all(view) is None and bn.MESSAGES
+
+
+def test_single_step_command_keeps_the_stored_state_of_earlier_runs(view):
+    _register_settings(showReport=False)
+    plugin._launch(view, plugin.AnalyzeTask(view, "all"))
+    before = adapter.load_state(view)
+    assert before["symbols"] > 0 and before["modules"] > 0
+    view.session_data.clear()                      # a reopened database: no cached analysis
+    task = plugin.AnalyzeTask(view, "strings")
+    plugin._launch(view, task)
+    assert task.completed and "symbols" not in task.analysis.decoded
+    after = adapter.load_state(view)
+    for field in ("symbols", "modules", "version_range", "backend", "is_nim"):
+        assert after[field] == before[field], field
+    assert after["strings"] == before["strings"] and after["decoded"] == before["decoded"]
