@@ -270,7 +270,7 @@ Optional environment variables of the tests:
 | Variable | Effect |
 |---|---|
 | `BN_PYTHON_API` | Directory that contains `binaryninja/`: the Python API sources the fake API is checked against (default: the usual installation folders; the check is skipped when none is found). |
-| `NIM_RECOVER_PERF` | `1` runs the wall-clock benchmark that checks that scanning a 64 MiB region does not hold the interpreter for more than 0.25 s at a time (skipped by default). |
+| `NIM_RECOVER_PERF` | `1` enables every wall-clock bound in `tests/test_core_hostile.py`: the benchmark that checks that scanning a 64 MiB region does not hold the interpreter for more than 0.25 s at a time, the time limits of the pathological-input cases (they run in a worker thread and fail when it does not finish in time), and the elapsed-time checks of `test_describe_value_of_a_large_binary_literal` and `test_long_printable_runs_are_scanned_in_linear_time`. By default these cases run without a clock limit and check only their results. |
 
 Coverage of the core (line and branch, at least 90% on CI):
 

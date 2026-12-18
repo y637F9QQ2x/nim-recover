@@ -187,6 +187,126 @@ def test_binary_matches_of_the_literal_layout_are_no_evidence():
     assert analysis.hints.memory.startswith("ARC/ORC")
 
 
+NIM_160 = ["greet_main_56", "split_pureZstrutils_12", "join_pureZstrutils_13", "getEnv_pureZos_4", "NimMain",
+           "NimMainModule"]
+
+
+@pytest.mark.parametrize("extra", [[], ["dollar__main_7"], ["dollar__main_7", "eqdestroy__systemZassertions_23",
+                                                                 "minuspercent__system_716"]])
+def test_nim_160_operators_do_not_hide_a_160_binary(extra):
+    """1.6.0 writes "$" of main as "dollar__main_7", which also reads as a 1.6.2+ "dollar": one such name used to
+    turn the 1.6.0 reading off for the whole binary (greet, split, join and getEnv stayed undecoded)."""
+    a = analyze(MemoryImage(), [SymbolInput(0x1000 + i, name) for i, name in enumerate(NIM_160 + extra)])
+    assert "names are read in the Nim 1.6.0 form (name_module_N) as well" in a.warnings
+    names = {e.symbol.raw: (e.symbol.name, e.symbol.scheme) for e in a.entries}
+    for raw, name in (("greet_main_56", "greet"), ("split_pureZstrutils_12", "split"), ("getEnv_pureZos_4", "getEnv")):
+        assert names[raw] == (name, "nim-1.6.0")
+    if extra:
+        assert names["dollar__main_7"] == ("$", "nim-1.6.0")
+        assert {m.key for m in a.modules} >= {(CATEGORY_PROJECT, "main"), (CATEGORY_STDLIB, "strutils")}
+
+
+def test_names_of_later_versions_still_rule_out_nim_160():
+    for later in ("dollar___main_u7", "greet__main_56", "greet_u0__main"):
+        a = analyze(MemoryImage(), [SymbolInput(0x1000 + i, name) for i, name in enumerate(NIM_160 + [later])])
+        assert not any("1.6.0" in w for w in a.warnings), later
+        assert all(e.symbol.scheme != "nim-1.6.0" for e in a.entries)
+    a = analyze(MemoryImage(), _syms((1, "dollar___main_u7", True)))
+    assert (a.entries[0].symbol.name, a.entries[0].symbol.scheme) == ("$", "nim-1.6")
+
+
+class _CountingPattern:
+    def __init__(self, pattern):
+        self.pattern = pattern
+        self.calls = 0
+
+    def match(self, text):
+        self.calls += 1
+        return self.pattern.match(text)
+
+
+def _cancel_after_the_first_pass(monkeypatch):
+    """A cancel callback that turns true once the first demangling pass is done, and a record of whether
+    ``_wants_160`` raised the cancellation."""
+    from nim_recover.core import recover
+
+    state = {"passes": 0, "raised_in_160": False}
+    real_all, real_160 = recover._demangle_all, recover._wants_160
+
+    def demangle_all(*args):
+        result = real_all(*args)
+        state["passes"] += 1
+        return result
+
+    def wants_160(*args):
+        try:
+            return real_160(*args)
+        except AnalysisCancelled:
+            state["raised_in_160"] = True
+            raise
+
+    monkeypatch.setattr(recover, "_demangle_all", demangle_all)
+    monkeypatch.setattr(recover, "_wants_160", wants_160)
+    return state, (lambda: state["passes"] >= 1)
+
+
+def test_nim_160_check_polls_cancel(monkeypatch):
+    """The check ran a regular expression and a decoder over every symbol with no cancel check (14 s for
+    100,000 crafted names)."""
+    from nim_recover.core import recover
+
+    hint = _CountingPattern(recover._V160_HINT)
+    monkeypatch.setattr(recover, "_V160_HINT", hint)
+    state, cancelled = _cancel_after_the_first_pass(monkeypatch)
+    symbols = [SymbolInput(i, f"a_{'q' * 50}{i}x_{i}") for i in range(20000)]
+    with pytest.raises(AnalysisCancelled):
+        analyze(MemoryImage(), symbols, cancelled=cancelled)
+    assert state["passes"] == 1 and state["raised_in_160"] and hint.calls <= 4096
+
+
+def test_nim_160_check_polls_cancel_while_reading_names_in_the_160_form(monkeypatch):
+    state, cancelled = _cancel_after_the_first_pass(monkeypatch)
+    symbols = [SymbolInput(i, f"dollar__main{chr(97 + i % 26)}_{i}") for i in range(5000)]
+    with pytest.raises(AnalysisCancelled):
+        analyze(MemoryImage(), symbols, cancelled=cancelled)
+    assert state["passes"] == 1 and state["raised_in_160"]
+
+
+def test_nim_160_check_looks_at_each_name_once_and_skips_oversized_names(monkeypatch):
+    from nim_recover.core import recover
+    from nim_recover.core.demangle import MAX_SYMBOL
+
+    hint = _CountingPattern(recover._V160_HINT)
+    monkeypatch.setattr(recover, "_V160_HINT", hint)
+    symbols = [SymbolInput(i, "x_main_1") for i in range(100)] + [SymbolInput(1000, "a" * MAX_SYMBOL + "_main_1")]
+    assert recover._wants_160(symbols, []) is False
+    assert hint.calls == 1
+    many = [SymbolInput(i, name) for i, name in enumerate(["a_systemZdollars_1", "b_system_2", "c_pureZstrutils_3"])]
+    assert recover._wants_160(many * 3, [], None) is True
+
+
+def test_a_project_module_named_like_a_library_directory_is_one_module():
+    """"core" alone is the project's core.nim: its procedures were filed under the standard library and its
+    init procedure under the project, two modules for one file."""
+    a = analyze(MemoryImage(), _syms((1, "run_u3__core", True), (2, "atmcoredotnim_Init000", True)))
+    assert [m.key for m in a.modules] == [(CATEGORY_PROJECT, "core")]
+    assert {e.module.key for e in a.entries} == {(CATEGORY_PROJECT, "core")}
+
+
+def test_an_acronym_module_is_one_module():
+    a = analyze(MemoryImage(), _syms((1, "serve_u12__srcZ7284848083erver", True),
+                                     (2, "atmsrcatsHTTPServerdotnim_Init000", True)))
+    assert [m.key for m in a.modules] == [(CATEGORY_PROJECT, "src/HTTPServer")]
+    assert {e.symbol.qualified for e in a.entries} == {"HTTPServer::serve", "HTTPServer::Init000"}
+
+
+def test_a_hash_scheme_inline_procedure_joins_its_library_module():
+    a = analyze(MemoryImage(), _syms((1, "isOnStack__plOlFfHBKoRbOFMgVjnlFQstrutils", True),
+                                     (2, "stdlib_strutilsInit000", True)))
+    assert [(m.key, m.path.path) for m in a.modules] == [((CATEGORY_STDLIB, "strutils"), "pure/strutils")]
+    assert a.modules[0].functions == (1,) and a.modules[0].init == (2,)
+
+
 def test_repeated_symbol_names_are_demangled_once(monkeypatch):
     from nim_recover.core import recover
 

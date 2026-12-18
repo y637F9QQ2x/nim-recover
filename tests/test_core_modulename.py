@@ -242,6 +242,88 @@ def test_init_path_decoding_is_bounded_on_a_crafted_long_component():
     assert peak < 32 << 20  # every reading used to be kept for every position (hundreds of MB)
 
 
+@pytest.mark.parametrize("name", ["core", "js", "windows", "arch", "packages", "pure", "std", "posix", "wrappers"])
+def test_a_single_component_named_like_a_library_directory_is_a_project_module(name):
+    """A unique name of one component is the module file itself, and lib/ has no core.nim, js.nim, ..."""
+    for module in (simplify(name, unique=True), simplify(name + ".nim", prefix="@m")):
+        assert (module.category, module.path) == (CATEGORY_PROJECT, name)
+    # below such a directory it is the library
+    assert simplify(name + "/x", unique=True).category == CATEGORY_STDLIB
+
+
+def test_single_component_library_modules_stay_library_modules():
+    for name in ("system", "nimrtl", "nimhcr"):
+        assert simplify(name, unique=True).category == CATEGORY_STDLIB
+    assert (simplify("posix", prefix="@p").category, simplify("posix", prefix="@p").path) == (CATEGORY_STDLIB,
+                                                                                              "posix/posix")
+    assert simplify("strutils.nim", prefix="@p").path == "pure/strutils"
+    assert simplify("core/macros", unique=True).category == CATEGORY_STDLIB
+
+
+@pytest.mark.parametrize("path", [
+    "src/HTTPServer", "IOStream", "src/API/client", "utils/ABCDEFGHI", "HTTP", "XMLParser", "src/XML_parser",
+    "a/B", "v2/API", "utils/ABCDEFGHIJKLMNOPQRSTUVWX", "lib/util2", "system/repr_v2", "my-project", "Shapes",
+])
+def test_decode_unique_digits_round_trips_acronyms(path):
+    """An upper-case code next to another one scored exactly what its two digits did, so the digits always won
+    ("src/HTTPServer" read "src/72848480Server")."""
+    assert decode_unique_digits(encode_unique(path, STYLE_DIGITS)) == path
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("srcZ7284848083erver", "src/HTTPServer"), ("737983tream", "IOStream"), ("srcZ658073Zclient", "src/API/client"),
+    ("md5", "md5"), ("x11", "x11"), ("i386", "i386"), ("v1950", "v1950"), ("caf195169", "caf195169"),
+    ("87in32Zfoo", "Win32/foo"), ("libZutil2", "lib/util2"), ("x" + "9" * 60, "x" + "9" * 60),
+])
+def test_decode_unique_digits_keeps_the_readings_of_numbers(text, expected):
+    assert decode_unique_digits(text) == expected
+
+
+def test_a_module_name_never_starts_with_a_literal_digit():
+    """A module name is an identifier: of "72848480Server" and "HTTPServer" only the second can be one."""
+    for text in ("7284848083erver", "srcZ7284848083erver", "658073", "aZ66"):
+        name = decode_unique_digits(text).rsplit("/", 1)[-1]
+        assert not name[0].isdigit(), (text, name)
+    assert decode_unique_digits("srcZ2fa") == "src/2fa"       # nothing else fits: the digit stays
+
+
+def _all_readings(run, i=0):
+    """Every reading of ``run`` (the brute force the dynamic program replaced): ``(choices, items)``."""
+    from nim_recover.core import modulename
+
+    if i == len(run):
+        yield (), ()
+        return
+    for choice, end, char, coded in modulename._run_items(run, i):
+        for choices, items in _all_readings(run, end):
+            yield (choice,) + choices, ((char, coded),) + items
+
+
+def test_best_reading_is_the_best_of_all_readings():
+    """The dynamic program finds the reading that listing every reading finds (same score, same tie-break)."""
+    import random
+
+    from nim_recover.core import modulename
+
+    rng = random.Random(51)
+    digits = "0123456789" * 2 + "65667283849578737980959798"
+    for _ in range(3000):
+        run = "".join(rng.choice(digits) for _ in range(rng.randint(1, 9))).lstrip("0") or "7"
+        prev, nxt = rng.choice(["", "/", "a", "."]), rng.choice(["", "/", "a", "."])
+        ident_start = prev in ("", "/") and rng.random() < 0.7
+        best = min(_all_readings(run), key=lambda reading: (
+            -modulename._score_reading(prev, list(reading[1]), nxt, ident_start), reading[0]))
+        expected = "".join(char for char, _coded in best[1])
+        assert modulename._best_reading(run, prev, nxt, ident_start) == expected, (run, prev, nxt, ident_start)
+
+
+def test_long_acronym_runs_are_read_whole():
+    """Every reading of a run used to be listed and cut at 256, which dropped the all-codes reading of long runs."""
+    path = "utils/" + "".join(chr(c) for c in range(65, 89))          # 24 letters: a run of 48 digits
+    encoded = encode_unique(path, STYLE_DIGITS)
+    assert len(encoded) == len("utilsZ") + 48 and decode_unique_digits(encoded) == path
+
+
 def test_unique_names_reject_a_trailing_newline(monkeypatch):
     from nim_recover.core import modulename
 

@@ -4,11 +4,15 @@ Each case here was a defect: an Itanium symbol whose substitutions double the
 demangled text every dozen characters (a few hundred characters asked for
 gigabytes), and scans whose regular expressions backtracked through long
 printable runs (an embedded text asset of a few megabytes took minutes).  The
-linear rewrites are checked against the original expressions on random data;
-the slow cases run with a bound wide enough to catch only an algorithmic
-regression.
+linear rewrites are checked against the original expressions on random data.
+The slow cases always run and check their results; their wall-clock bounds
+(and the benchmark that a scan does not hold the interpreter) apply only with
+``NIM_RECOVER_PERF=1``, since shared CI runners under coverage are several
+times slower than a workstation.  Without it a case that loops forever is
+stopped by the CI job's time limit instead.
 """
 
+import ast
 import os
 import random
 import re
@@ -17,6 +21,7 @@ import threading
 import time
 import tracemalloc
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +41,9 @@ from nim_recover.core.sources import find_source_paths, path_spans
 from nim_recover.core.strings import (KIND_V1, KIND_V2, MAX_LITERAL, MAX_STRINGS, NimString, NimStringRef, StringScan,
                                       describe_value, is_text, scan_strings, strlit_flag)
 from test_core_fuzz import random_string_images
+
+#: Wall-clock bounds are checked only when this is set (``NIM_RECOVER_PERF=1``).
+PERF = os.environ.get("NIM_RECOVER_PERF") == "1"
 
 #: The expressions the linear scanners replaced: the oracle for the rewrites.
 OLD_PATH = re.compile(rb"[\x20-\x7e\x80-\xff]{3,1024}?\.nim(?=[\x00(:])")
@@ -131,9 +139,11 @@ def test_mutated_doubling_symbols_raise_only_parse_errors():
 
 
 def _outcome_within(seconds, fn, *args):
-    """``fn(*args)`` run in a daemon thread: ``("ok", result)``, ``("raised", exc)`` or ``("hung", None)``.
+    """``fn(*args)``: ``("ok", result)``, ``("raised", exc)`` or, with ``NIM_RECOVER_PERF=1``, ``("hung", None)``.
 
-    A parser that loops forever must fail its test, not hang the test run (and CI) with it.
+    With ``NIM_RECOVER_PERF=1`` the call runs in a daemon thread that gets ``seconds`` to finish, so a parser
+    that loops forever fails its test instead of hanging the run.  By default it runs to completion with no
+    clock limit (the CI job's own time limit stops a real hang): a fixed budget fails on slow shared runners.
     """
     outcome = ["hung", None]
 
@@ -143,10 +153,62 @@ def _outcome_within(seconds, fn, *args):
         except Exception as exc:  # noqa: BLE001 - reported to the test
             outcome[:] = ["raised", exc]
 
+    if not PERF:
+        run()
+        return tuple(outcome)
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
     worker.join(seconds)
     return tuple(outcome)
+
+
+def test_default_runs_apply_no_clock_limit(monkeypatch):
+    """Without NIM_RECOVER_PERF a slow but correct call is never reported as hung (a zero budget would)."""
+    monkeypatch.setitem(globals(), "PERF", False)
+    assert _outcome_within(0, lambda: 42) == ("ok", 42)
+    status, value = _outcome_within(0, demangle_itanium, "_ZN")
+    assert status == "raised" and isinstance(value, ParseError)
+
+
+_CLOCK_NAMES = frozenset({"elapsed", "started", "ticks"})
+_CLOCK_CALLS = frozenset({"perf_counter", "monotonic", "process_time", "time", "perf_counter_ns", "monotonic_ns"})
+
+
+def _reads_a_clock(node):
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in _CLOCK_NAMES:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _CLOCK_CALLS and isinstance(sub.value, ast.Name) \
+                and sub.value.id == "time":
+            return True
+    return False
+
+
+def _mentions_perf(node):
+    return any(isinstance(sub, ast.Name) and sub.id == "PERF" or
+               isinstance(sub, ast.Constant) and sub.value == "NIM_RECOVER_PERF" for sub in ast.walk(node))
+
+
+def test_wall_clock_comparisons_are_gated():
+    """Every comparison of a clock reading in the tests runs only with NIM_RECOVER_PERF (the suite's hard rule)."""
+    ungated = []
+    for path in sorted(Path(__file__).resolve().parent.glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare) or not _reads_a_clock(node):
+                continue
+            gated = False
+            current = node
+            while current in parents and not gated:
+                current = parents[current]
+                if isinstance(current, ast.If) and _mentions_perf(current.test):
+                    gated = True
+                elif isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    gated = any(_mentions_perf(d) for d in current.decorator_list)
+            if not gated:
+                ungated.append(f"{path.name}:{node.lineno}")
+    assert ungated == []
 
 
 @pytest.mark.parametrize("symbol", ["_ZN", "_ZNK", "_ZNr", "_ZNV", "_ZNVK", "_ZNR", "_ZNO", "_ZNKR", "_ZL", "_Z1fP",
@@ -312,7 +374,10 @@ def test_describe_value_of_a_large_binary_literal():
     value = random.Random(24).randbytes(1 << 18)
     started = time.perf_counter()
     text = describe_value(value)
-    assert time.perf_counter() - started < 30 and text == _describe_bytewise(value)
+    elapsed = time.perf_counter() - started
+    assert text == _describe_bytewise(value)
+    if PERF:
+        assert elapsed < 30
 
 
 def test_long_printable_runs_are_scanned_in_linear_time():
@@ -327,7 +392,8 @@ def test_long_printable_runs_are_scanned_in_linear_time():
     elapsed = time.perf_counter() - started
     assert [c.text for c in chains] == ["|unknown.main.Dog:ObjectType|RootObj|"]
     assert [p.path for p in paths] == ["/x/main.nim"] and len(analysis.sources) == 1
-    assert elapsed < 30   # catches only an algorithmic regression: the scans take milliseconds
+    if PERF:
+        assert elapsed < 30   # catches only an algorithmic regression: the scans take milliseconds
 
 
 def test_find_bytes_matches_bytes_find():
@@ -348,8 +414,7 @@ def test_find_bytes_matches_bytes_find():
         find_bytes(b"abc", b"b", 0, 0)
 
 
-@pytest.mark.skipif(os.environ.get("NIM_RECOVER_PERF") != "1",
-                    reason="wall-clock benchmark: set NIM_RECOVER_PERF=1 to run it")
+@pytest.mark.skipif(not PERF, reason="wall-clock benchmark: set NIM_RECOVER_PERF=1 to run it")
 def test_whole_region_scans_do_not_hold_the_interpreter():
     """A ticker thread must keep running while a 64 MiB zero-filled region is scanned."""
     image = MemoryImage([Region(0x100000, bytes(64 << 20))])

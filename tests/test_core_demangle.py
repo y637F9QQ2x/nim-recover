@@ -310,3 +310,79 @@ def test_scoped_cpp_names_are_not_nim_runtime_or_entry_points(raw):
 def test_free_cpp_entry_points_and_runtime_procedures_stay_recognised():
     assert demangle("_Z7PreMainv").kind == KIND_MAIN and demangle("_Z13NimMainModulev").kind == KIND_MAIN
     assert demangle("?PreMain@@YAXXZ").kind == KIND_MAIN and demangle("?raiseOverflow@@YAXXZ").kind == KIND_RUNTIME
+
+
+# --------------------------------------------------------------------------- regressions
+
+
+def test_decode_type_to_c_reads_the_codes_of_non_ascii_bytes_as_utf8():
+    """typeToC writes each byte of a non-ASCII name as its code: "Café" is "caf195169", which read "caf1_1E"."""
+    assert decode_type_to_c("caf195169") == "café"
+    assert decode_type_to_c("dog58caf195169objecttype") == "dog:caféobjecttype"
+    assert decode_type_to_c("229173151") == "字"
+    assert decode_type_to_c("240159152128x") == "😀x"
+    # a byte that is not part of a valid sequence is escaped (it read as "1_": the code 195 split as 1, 95)
+    assert decode_type_to_c("x195") == "x\\xc3"
+    assert decode_type_to_c("x195y169") == "x\\xc3y\\xa9"
+    assert decode_type_to_c("x255") == "x\\xff"
+    # the printable ASCII codes are unchanged
+    assert decode_type_to_c("a126b") == "a~b" and decode_type_to_c("a32b") == "a b"
+    nti = demangle("NTIcaf195169__9bx6ivtd9b8Z9bHJ5C9bNZaIqg_")
+    assert nti.kind == KIND_RTTI and nti.type_name == "café"
+
+
+@pytest.mark.parametrize("raw, module", [
+    # up to Nim 1.4 an inline procedure's symbol ends in the plain name of its module, not a unique module name
+    ("isOnStack__plOlFfHBKoRbOFMgVjnlFQstrutils", (CATEGORY_STDLIB, "pure/strutils")),
+    ("isOnStack__plOlFfHBKoRbOFMgVjnlFQ_3strutils", (CATEGORY_STDLIB, "pure/strutils")),
+    ("isOnStack__plOlFfHBKoRbOFMgVjnlFQtables", (CATEGORY_STDLIB, "pure/collections/tables")),
+    ("isOnStack__plOlFfHBKoRbOFMgVjnlFQmain", (CATEGORY_PROJECT, "main")),
+    # "O" and "Z" are letters of a plain name, not the "." and "/" of a unique module name
+    ("isOnStack__plOlFfHBKoRbOFMgVjnlFQmyOZlib", (CATEGORY_PROJECT, "myOZlib")),
+])
+def test_hash_scheme_module_suffix_is_a_plain_module_name(raw, module):
+    symbol = demangle(raw)
+    assert symbol.scheme == SCHEME_HASH and _module(symbol) == module
+
+
+def test_hash_scheme_module_is_the_module_of_its_init_procedure():
+    """Both name lib/pure/strutils: before the fix the binary showed a project "strutils" and the library one."""
+    inline = demangle("isOnStack__plOlFfHBKoRbOFMgVjnlFQstrutils")
+    init = demangle("stdlib_strutilsInit000")
+    assert inline.module.key == init.module.key and inline.module.category == CATEGORY_STDLIB
+
+
+@pytest.mark.parametrize("raw, name, operator, module", [
+    ("dollar__main_7", "$", True, (CATEGORY_PROJECT, "main")),
+    ("eqdestroy__systemZassertions_23", "=destroy", False, (CATEGORY_STDLIB, "system/assertions")),
+    ("minuspercent__system_716", "-%", True, (CATEGORY_STDLIB, "system")),
+    ("X5BX5D__main_12", "[]", True, (CATEGORY_PROJECT, "main")),
+])
+def test_nim_160_operators_are_read_in_the_160_form(raw, name, operator, module):
+    """1.6.0 mangles "$" to "dollar_": "dollar__main_7" also has the 1.6.2+ shape of a procedure "dollar"."""
+    assert demangle(raw).scheme == SCHEME_V16                 # without allow_160 the 1.6.2+ reading stays
+    symbol = demangle(raw, allow_160=True)
+    assert (symbol.scheme, symbol.name, symbol.operator) == (SCHEME_V160, name, operator)
+    assert (_module(symbol), symbol.counter, symbol.exact) == (module, raw.rsplit("_")[-1], True)
+
+
+def test_nim_160_alternative_reading():
+    from nim_recover.core.demangle import _v160_alternative
+
+    assert _v160_alternative("dollar__main_7").group("name") == "dollar_"
+    assert _v160_alternative("greet__main_56") is None          # "greet_" is no mangled name
+    assert _v160_alternative("dollar___main_7") is None         # 1.6.0 reading "dollar__": no name ends in "__"
+    assert _v160_alternative("XZ__main_5") is None              # "XZ_" is no exact escape
+    assert _v160_alternative("no_counter") is None              # not of the 1.6.0 shape
+
+
+@pytest.mark.parametrize("raw, name, scheme", [
+    ("dollar___main_u7", "$", SCHEME_V16),          # 1.6.20: the "u" marker rules the 1.6.0 reading out
+    ("dollar___main_7", "$", SCHEME_V16),           # 1.6.2: "dollar_" + "__" + module
+    ("greet__main_56", "greet", SCHEME_V16),        # no mangled operator in the 1.6.0 reading ("greet_")
+    ("dollar_u0__main", "dollar", SCHEME_V24),
+])
+def test_nim_160_alternative_leaves_other_names_alone(raw, name, scheme):
+    symbol = demangle(raw, allow_160=True)
+    assert (symbol.name, symbol.scheme) == (name, scheme)
+    assert demangle(raw) == symbol

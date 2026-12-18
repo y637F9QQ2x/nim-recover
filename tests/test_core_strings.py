@@ -161,6 +161,35 @@ def test_describe_value():
     assert describe_value(b"abcdef", limit=3) == "abc"
 
 
+@pytest.mark.parametrize("value", [
+    "字é text ".encode() * 40000,                       # UTF-8: the str.translate slices
+    b"\xc3\xa9\xff" * 100000,                            # not UTF-8: the loop over the UTF-8 sequences
+    b"\xff" * 300000,                                    # not UTF-8, no sequence at all
+])
+def test_describe_value_polls_cancel_while_it_works(value):
+    """A literal can be 64 MiB (30 s to describe): Cancel is polled about every 64 KiB of it."""
+    polls = []
+    assert describe_value(value, cancelled=lambda: polls.append(1) and False) == describe_value(value)
+    assert 2 <= len(polls) <= 2 * len(value) // (1 << 16) + 2
+    calls = {"n": 0}
+
+    def third():
+        calls["n"] += 1
+        return calls["n"] >= 3
+
+    with pytest.raises(AnalysisCancelled):
+        describe_value(value, cancelled=third)
+    assert calls["n"] == 3
+
+
+def test_describe_value_of_a_short_literal_does_not_poll():
+    def never():
+        raise AssertionError("polled")
+
+    assert describe_value(b"short\xff", cancelled=never) == "short\\xff"
+    assert describe_value(b"x" * 1000, cancelled=never) == "x" * 1000
+
+
 def test_nim_string_is_frozen():
     item = NimString(KIND_V2, 0x10, 2, b"hi", 8)
     with pytest.raises(Exception):

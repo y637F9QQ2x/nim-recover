@@ -6,6 +6,7 @@ the results must have (a decoded name re-encodes to the input, a literal's
 characters end in a NUL, ...).
 """
 
+import functools
 import random
 import string
 
@@ -20,7 +21,9 @@ from nim_recover.core.mangle import mangle, unmangle
 from nim_recover.core.modulename import (STYLE_DIGITS, STYLE_ORDS, decode_init_path, decode_unique,
                                          decode_unique_digits, decode_unique_ords, encode_unique, simplify)
 from nim_recover.core.recover import RecoverOptions, SymbolInput, analyze
-from nim_recover.core.rtti import find_type_chains, find_type_infos, parse_type_chain, parse_type_name
+from nim_recover.core.report import _STATE_FIELDS, METADATA_FORMAT, METADATA_VERSION, merge_state, read_state
+from nim_recover.core.rtti import (find_type_chains, find_type_infos, parse_type_chain, parse_type_name,
+                                   type_info_layout)
 from nim_recover.core.sources import find_source_paths
 from nim_recover.core.strings import scan_strings, strlit_flag
 
@@ -248,7 +251,7 @@ def test_type_name_parsers():
 
 def test_whole_analysis_on_mutated_inputs():
     rng = random.Random(12)
-    for index in range(ITERATIONS // 10):
+    for index in range(ITERATIONS):
         name = nf.names()[index % len(nf.names())]
         image = nf.image(name)
         regions = []
@@ -263,6 +266,207 @@ def test_whole_analysis_on_mutated_inputs():
                    for _ in range(rng.randint(0, 40))]
         analysis = analyze(mutated, symbols, RecoverOptions(max_strings=rng.choice([1, 50, 1000])))
         assert analysis.detection.score >= 0
+
+
+# --------------------------------------------------------------------------- mutated fixture regions
+
+
+@functools.lru_cache(maxsize=None)
+def _landmarks(name):
+    """Offsets worth cutting or overwriting in each region of a fixture: ``{region index: {kind: [offsets]}}``.
+
+    ``nul``: the terminating NUL of a literal; ``header``: a literal's header words; ``ref``: the length word of
+    a NimStringV2 constant; ``info``: the start of a TNimTypeV2 record; ``name``: a type name string.
+    """
+    image = nf.image(name)
+    marks = {index: {"nul": [], "header": [], "ref": [], "info": [], "name": []} for index in range(len(image.regions))}
+
+    def mark(kind, address):
+        region = image.region_at(address)
+        if region is not None:
+            marks[image.regions.index(region)][kind].append(address - region.start)
+
+    scan = scan_strings(image)
+    for item in scan.strings:
+        mark("nul", item.data_address + item.length)
+        mark("header", item.address)
+        if item.kind == "v1":
+            mark("header", item.address + image.ptrsize)
+    for ref in scan.refs:
+        mark("ref", ref.address)
+    for info in find_type_infos(image):
+        mark("info", info.address)
+        mark("name", info.name.address)
+    for chain in find_type_chains(image):
+        mark("name", chain.address)
+    return marks
+
+
+def _mutated_fixture(rng, name):
+    """A fixture image with bit flips, regions cut at random or telling offsets, and inflated length words."""
+    image = nf.image(name)
+    p = image.ptrsize
+    order = "big" if image.big_endian else "little"
+    marks = _landmarks(name)
+    layout = type_info_layout(p)
+    regions = []
+    for index, region in enumerate(image.regions):
+        data = bytearray(region.data)
+        spots = marks[index]
+        for _ in range(rng.randint(0, 3)):                       # inflated header, length and size words
+            kind = rng.choice(["header", "ref", "info"])
+            if not spots[kind]:
+                continue
+            at = rng.choice(spots[kind])
+            if kind == "info":
+                at += rng.choice([layout["size"], layout["name"], layout["display"], layout["align"]])
+            room = len(data) - at - p - 1
+            length = rng.choice([room, room + 1, len(data), 1 << 20, (1 << 24) - 1, 1 << 26, (1 << 26) + 1,
+                                 strlit_flag(p) - 1, rng.randrange(1 << (8 * p - 2))])
+            word = max(0, length) | (strlit_flag(p) if kind != "info" or rng.random() < 0.5 else 0)
+            data[at:at + p] = (word & ((1 << 8 * p) - 1)).to_bytes(p, order)[:max(0, len(data) - at)]
+            del data[len(region.data):]
+        for _ in range(rng.randint(0, 12)):                      # bit flips
+            if data:
+                data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
+        if rng.random() < 0.5:                                   # truncation
+            cuts = [rng.randrange(len(data) + 1)]
+            cuts += [at + delta for at in spots["nul"] for delta in (0, 1)]                 # at or just past a NUL
+            cuts += [at + layout["name"] + rng.randrange(p) for at in spots["info"]]      # inside the name field
+            cuts += [at + rng.randrange(1, 8) for at in spots["name"]]                     # inside a type name
+            data = data[:min(len(data), max(0, rng.choice(cuts)))]
+        regions.append(Region(region.start, bytes(data), region.name, region.writable))
+    return MemoryImage(regions, ptrsize=p, big_endian=image.big_endian, code=image.code_ranges)
+
+
+def _fixture_mutations(seed):
+    rng = random.Random(seed)
+    names = nf.names()
+    for index in range(ITERATIONS):
+        yield _mutated_fixture(rng, names[index % len(names)])
+
+
+def test_string_scan_on_mutated_fixtures():
+    found = 0
+    for image in _fixture_mutations(14):
+        try:
+            scan = scan_strings(image, kind=None)
+        except (ParseError, LimitError):
+            continue
+        _check_scan(image, scan)
+        for ref in scan.refs:
+            assert image.word(ref.address) == ref.length and image.word(ref.address + image.ptrsize) == ref.payload
+        found += len(scan.strings)
+    assert found > ITERATIONS                                    # most mutations keep most literals
+
+
+def test_type_information_scans_on_mutated_fixtures():
+    found = 0
+    for image in _fixture_mutations(15):
+        try:
+            infos = find_type_infos(image)
+            chains = find_type_chains(image)
+        except (ParseError, LimitError):
+            continue
+        for info in infos:
+            assert 0 < info.size <= 1 << 28 and info.align in (1, 2, 4, 8, 16, 32, 64, 128) and info.depth <= 64
+            assert image.read(info.address, type_info_layout(image.ptrsize)["end"]) and info.name.type
+            assert image.cstring(info.name.address).decode("utf-8") == info.name.text
+        for chain in chains:
+            assert chain.text.startswith("|") and chain.text.endswith("|") and chain.chain
+            assert image.cstring(chain.address).decode("utf-8") == chain.text
+        found += len(infos) + len(chains)
+    assert found > 0
+
+
+def test_source_path_scan_on_mutated_fixtures():
+    found = 0
+    for image in _fixture_mutations(16):
+        try:
+            paths = find_source_paths(image)
+        except (ParseError, LimitError):
+            continue
+        assert len({p.path for p in paths}) == len(paths)
+        for path in paths:
+            raw = path.path.encode("utf-8")
+            assert path.path.endswith(".nim") and len(path.path) >= 5
+            assert image.read(path.address, len(raw)) == raw
+        found += len(paths)
+    assert found > ITERATIONS
+
+
+# --------------------------------------------------------------------------- stored view state
+
+
+def _random_json_like(rng, depth=0):
+    kind = rng.randrange(12 if depth < 3 else 9)
+    if kind == 0:
+        return None
+    if kind == 1:
+        return rng.random() < 0.5
+    if kind == 2:
+        return rng.choice([0, 1, -1, 7, 2 ** 63, -(2 ** 63), 10 ** 400, rng.randrange(-1000, 1000)])
+    if kind == 3:
+        return rng.choice([0.0, -0.0, 2.5, -3.75, float("nan"), float("inf"), float("-inf"), 1e308, rng.random()])
+    if kind in (4, 5):
+        return rng.choice(["", "x", METADATA_FORMAT, "nim-recover-state ", "1", "symbols", "\0", "é字", "a" * 300])
+    if kind == 6:
+        return rng.choice([b"", b"\xff", bytearray(b"x")])
+    if kind == 7:
+        return (rng.random(), "t")
+    if kind == 8:
+        return rng.choice([METADATA_VERSION, 0, 99, "1", True, None])
+    if kind in (9, 10):
+        return [_random_json_like(rng, depth + 1) for _ in range(rng.randint(0, 5))]
+    keys = [rng.choice([*FIELD_TYPES, "format", "version", "extra", 1, 2.5, None, True, ("t",)])
+            for _ in range(rng.randint(0, 6))]
+    return {key: _random_json_like(rng, depth + 1) for key in keys}
+
+
+FIELD_TYPES = {name: kind for name, kind, _default in _STATE_FIELDS}
+
+
+def _random_state(rng):
+    """A summary with random fields, a summary with a random layout marker, or any JSON-like value."""
+    choice = rng.randrange(4)
+    if choice == 0:
+        return _random_json_like(rng)
+    value = {"format": METADATA_FORMAT, "version": METADATA_VERSION} if choice < 3 else {}
+    if choice == 2:
+        value["version"] = _random_json_like(rng)
+    for name in FIELD_TYPES:
+        if rng.random() < 0.8:
+            value[name] = _random_json_like(rng)
+    for _ in range(rng.randint(0, 3)):
+        value[rng.choice([1, None, 2.5, True, "extra", ("t",)])] = _random_json_like(rng)
+    return value
+
+
+def test_read_state_on_random_values():
+    """Whatever the view's metadata holds, read_state gives None or a summary with exactly the known field types."""
+    rng = random.Random(17)
+    read = 0
+    for _ in range(ITERATIONS):
+        value = _random_state(rng)
+        state = read_state(value)
+        if state is None:
+            continue
+        read += 1
+        assert set(state) == {"format", "version", *FIELD_TYPES}
+        assert state["format"] == METADATA_FORMAT and type(state["version"]) is int
+        assert state["version"] >= METADATA_VERSION
+        for name, kind in FIELD_TYPES.items():
+            field = state[name]
+            assert type(field) is kind, (name, field)
+            if kind is float:
+                assert field - field == 0                        # finite
+            elif kind is int:
+                assert field >= 0
+            elif kind is list:
+                assert all(type(item) is str for item in field) and field == sorted(set(field))
+        assert read_state(state) == state                        # a summary it gave reads back unchanged
+        merge_state(state, state)
+    assert read > ITERATIONS // 4
 
 
 @pytest.mark.parametrize("limit", [0, 1])

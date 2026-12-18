@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from .cxxabi import CppName, demangle_itanium, demangle_msvc, split_vendor_suffix
 from .errors import ParseError
@@ -91,6 +91,8 @@ _OBJECT_TYPE = "colonObjectType_"
 _STDCALL = re.compile(r"^(?P<name>[^@?]+)@\d+$")
 _NIM_C_TYPE = re.compile(r"^ty(?P<kind>[A-Z][A-Za-z]*)_(?P<name>[A-Za-z0-9_]*?)_?_" + _HASH_SYMBOL + r"{20,24}$")
 _INIT_KINDS = MappingProxyType({"Init000": KIND_INIT, "DatInit000": KIND_DATINIT, "HcrInit000": KIND_HCRINIT})
+#: The characters ``typeToC`` writes as letters of its own.
+_TYPE_TO_C_CHARS = MappingProxyType({"O": ".", "L": "[", "T": "]", "_": ", "})
 #: Types that Nim's own ``--debugger:native`` encoder writes by name (a C++ compiler would use builtin codes).
 _NIM_TYPE_NAMES = frozenset({
     "string", "cstring", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
@@ -155,41 +157,42 @@ def decode_type_to_c(text: str) -> str:
     """Invert the compiler's ``typeToC`` (``dog58objecttype`` -> ``dog:objecttype``).
 
     ``typeToC`` lower-cases letters, drops spaces, writes ``,`` as ``_``,
-    ``.`` as ``O``, brackets as ``L``/``T`` and everything else as its
-    decimal code, so the case of the original name is lost.
+    ``.`` as ``O``, brackets as ``L``/``T`` and every other byte (digits
+    and the UTF-8 bytes of non-ASCII names included) as its decimal code,
+    so the case of the original name is lost.  The bytes 128-255 of a name
+    are collected and read as UTF-8 (``caf195169`` is ``café``); a byte
+    that is not part of a valid sequence is shown as ``\\xNN``.
     """
-    out = []
+    out: List[str] = []
+    pending = bytearray()  # consecutive codes of non-ASCII bytes
+
+    def flush() -> None:
+        if pending:
+            out.append(pending.decode("utf-8", "backslashreplace"))
+            pending.clear()
+
     i = 0
     while i < len(text):
         c = text[i]
-        if "a" <= c <= "z":
-            out.append(c)
-            i += 1
-        elif c == "O":
-            out.append(".")
-            i += 1
-        elif c == "L":
-            out.append("[")
-            i += 1
-        elif c == "T":
-            out.append("]")
-            i += 1
-        elif c == "_":
-            out.append(", ")
-            i += 1
-        elif "0" <= c <= "9":
+        if "0" <= c <= "9":
             width = 3 if c in "12" else 2
             chunk = text[i:i + width]
             # isascii: str.isdigit also accepts characters such as "²" that int() rejects
-            if len(chunk) == width and chunk.isascii() and chunk.isdigit() and 32 <= int(chunk) <= 126:
-                out.append(chr(int(chunk)))
-                i += width
-            else:
-                out.append(c)
-                i += 1
-        else:
-            out.append(c)
-            i += 1
+            if len(chunk) == width and chunk.isascii() and chunk.isdigit():
+                value = int(chunk)
+                if 128 <= value <= 255:
+                    pending.append(value)
+                    i += width
+                    continue
+                if 32 <= value <= 126:
+                    flush()
+                    out.append(chr(value))
+                    i += width
+                    continue
+        flush()
+        out.append(_TYPE_TO_C_CHARS.get(c, c))  # lower-case letters (and anything unexpected) stand for themselves
+        i += 1
+    flush()
     return "".join(out)
 
 
@@ -284,6 +287,12 @@ def _plain(symbol: str, core: str, suffix: str, style: Optional[str], allow_160:
         module = _module_from_unique(match.group("module"), style)
         if module is None:
             continue
+        if allow_160 and scheme == SCHEME_V16 and not match.group("marker"):
+            older = _v160_alternative(core)
+            if older is not None:
+                result = _v160_symbol(symbol, older, suffix, style)
+                if result is not None:
+                    return result
         name, operator, exact = _decode_identifier(match.group("name"))
         counter = match.group("marker") + match.group("counter")
         return NimSymbol(symbol, KIND_PROC, name, scheme, module, match.group("module"), counter, suffix=suffix,
@@ -293,7 +302,12 @@ def _plain(symbol: str, core: str, suffix: str, style: Optional[str], allow_160:
         name, operator, exact = _decode_identifier(match.group("name"))
         module = None
         if match.group("module"):
-            module = _module_from_unique(match.group("module"), style)
+            # up to 1.4 the suffix (inline procedures) is the module's plain name, not a unique module name: it
+            # is looked up like a name relative to a search path ("strutils" is lib/pure/strutils)
+            try:
+                module = simplify(match.group("module"), prefix="@p")
+            except ParseError:  # pragma: no cover - a non-empty name of letters and digits is always a path
+                module = None
         return NimSymbol(symbol, KIND_PROC, name, SCHEME_HASH, module, match.group("module") or "",
                          match.group("hash"), suffix=suffix, operator=operator, exact=exact)
     extern = _extern(symbol, core, suffix)
@@ -302,12 +316,36 @@ def _plain(symbol: str, core: str, suffix: str, style: Optional[str], allow_160:
     if allow_160:
         match = _FORM_V160.match(core)
         if match is not None:
-            module = _module_from_unique(match.group("module"), style)
-            if module is not None:
-                name, operator, exact = _decode_identifier(match.group("name"))
-                return NimSymbol(symbol, KIND_PROC, name, SCHEME_V160, module, match.group("module"),
-                                 match.group("counter"), suffix=suffix, operator=operator, exact=exact)
+            return _v160_symbol(symbol, match, suffix, style)
     return None
+
+
+def _v160_alternative(core: str) -> Optional["re.Match[str]"]:
+    """The Nim 1.6.0 reading of ``core``, a name of the 1.6.2+ shape without the ``u`` marker, when it is one.
+
+    Nim 1.6.0 writes ``<mangled name>_<module>_<n>``, and the mangling ends a name with ``_`` when it wrote an
+    operator word or a hex escape.  So ``$`` of module ``main`` is ``dollar__main_7`` and ``=destroy`` is
+    ``eqdestroy__..._23``: the shape of a 1.6.2+ name ``dollar`` (or ``eqdestroy``).  The 1.6.0 reading is
+    returned when its name is such a mangled name (an operator, a hook, an identifier with escaped bytes).
+    """
+    match = _FORM_V160.match(core)
+    if match is None:
+        return None
+    name = match.group("name")
+    # a mangled name ends in exactly one "_": no Nim identifier or operator ends in "_"
+    if not name.endswith("_") or name.endswith("__"):
+        return None
+    return match if _decode_identifier(name)[2] else None
+
+
+def _v160_symbol(symbol: str, match: "re.Match[str]", suffix: str, style: Optional[str]) -> Optional[NimSymbol]:
+    """The symbol of a :data:`_FORM_V160` match (``None`` when its module is no unique module name)."""
+    module = _module_from_unique(match.group("module"), style)
+    if module is None:
+        return None
+    name, operator, exact = _decode_identifier(match.group("name"))
+    return NimSymbol(symbol, KIND_PROC, name, SCHEME_V160, module, match.group("module"), match.group("counter"),
+                     suffix=suffix, operator=operator, exact=exact)
 
 
 def _generated(symbol: str, core: str, suffix: str) -> Optional[NimSymbol]:
@@ -459,7 +497,9 @@ def demangle(symbol: str, *, style: Optional[str] = None, allow_160: bool = Fals
     :data:`~.modulename.STYLE_DIGITS` from 2.2 on; see
     :class:`~.modulename.StyleVotes`); without it each name picks the more
     plausible reading.  ``allow_160`` also accepts the single-underscore
-    form of Nim 1.6.0, which plain C names can resemble.
+    form of Nim 1.6.0, which plain C names can resemble, and reads a name
+    of the 1.6.2+ form without the ``u`` marker in the 1.6.0 form when that
+    gives a mangled operator or hook (``dollar__main_7`` is ``$``).
     """
     if not isinstance(symbol, str) or not symbol or len(symbol) > MAX_SYMBOL:
         return None

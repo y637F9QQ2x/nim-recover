@@ -12,7 +12,7 @@ from nim_recover.core.report import (MAX_NAME, MAX_REPORT_STRINGS, MAX_REPORT_TY
                                      applied_rows, export, function_names, markdown_report, metadata_summary,
                                      plaintext_report, read_state, rtti_label, sanitize_name, string_label)
 from nim_recover.core.rtti import KIND_CHAIN, RttiName, TypeRef
-from nim_recover.core.strings import KIND_V2, NimString
+from nim_recover.core.strings import KIND_V2, NimString, describe_value
 from test_core_strings import v2
 
 RUNTIME = b"fatal.nim\0sysFatal\0SIGSEGV: Illegal storage access. (Attempt to read from nil?)\0"
@@ -143,6 +143,49 @@ def test_export_can_be_cancelled():
     polls = []
     assert len(export(many, cancelled=lambda: polls.append(1) and False)["strings"]["items"]) == 300
     assert len(polls) == 5                                   # literals 0, 64, 128, 192 and 256
+
+
+def _one_large_literal(value):
+    analysis = analyze(MemoryImage([Region(0x100000, v2(value))]), (), RecoverOptions(symbols=False, rtti=False))
+    assert [s.length for s in analysis.strings.strings] == [len(value)]
+    return analysis
+
+
+def test_export_polls_cancel_while_a_large_literal_is_described():
+    """The export polled only before every 64th literal: describing one 64 MiB literal ignored Cancel for 30 s."""
+    value = b"\xc3\xa9\xff" * (1 << 18)                    # 768 KiB that is not UTF-8: the slow path
+    analysis = _one_large_literal(value)
+    calls = {"n": 0}
+
+    def cancelled():
+        calls["n"] += 1
+        return calls["n"] >= 2       # the first poll is before the only literal: the second is while describing it
+
+    with pytest.raises(AnalysisCancelled):
+        export(analysis, cancelled=cancelled)
+    assert calls["n"] == 2
+    seen = []
+    data = export(analysis, cancelled=lambda: False, progress=seen.append)
+    assert data["strings"]["items"][0]["value"] == describe_value(value)
+    assert seen == ["Exporting string literals (1/1)"]
+
+
+def test_export_polls_cancel_after_every_64_kib_of_literals():
+    blob = b"".join(v2(bytes([0x61 + i % 26]) * 40000) for i in range(10))
+    analysis = analyze(MemoryImage([Region(0, blob)]), (), RecoverOptions(symbols=False, rtti=False))
+    assert len(analysis.strings.strings) == 10
+    polls = []
+    export(analysis, cancelled=lambda: polls.append(1) and False)
+    assert len(polls) == 5                                   # literals 0, 2, 4, 6 and 8: 80,000 bytes each time
+
+
+def test_export_reports_progress():
+    blob = b"".join(v2(f"s{i}") for i in range(1500)) + v2(b"x" * 70000)
+    analysis = analyze(MemoryImage([Region(0, blob)]), (), RecoverOptions(symbols=False, rtti=False))
+    seen = []
+    export(analysis, progress=seen.append)
+    assert seen == ["Exporting string literals (1/1501)", "Exporting string literals (1025/1501)",
+                    "Exporting string literals (1501/1501)"]
 
 
 def test_metadata_summary_is_simple():

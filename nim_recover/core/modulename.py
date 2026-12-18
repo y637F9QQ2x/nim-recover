@@ -139,6 +139,13 @@ def decode_unique_ords(text: str) -> str:
 
 # per-character plausibility of an encoded byte in a 2.2+ name, by kind
 _CODE_SCORE_OTHER = -2.0
+#: An upper-case letter code next to another one (``HTTP``, ``IO``): more than the 2.0 of its two digits read
+#: literally, so that an acronym is not left as digits.
+_ACRONYM_SCORE = 2.5
+#: A module name (the last path component) is a Nim identifier: a reading that starts it with anything but a letter
+#: (a literal digit, ``_``, ``-``, punctuation) costs more than any other difference between the readings of a
+#: run (at most :data:`_MAX_DIGIT_RUN` digits, at most 3 per character), so it is taken only when nothing else fits.
+_IDENT_START_COST = 1000.0
 _MAX_DIGIT_RUN = 48
 
 
@@ -154,71 +161,157 @@ def _kind(c: str) -> str:
     return "other"
 
 
-def _digits_run_options(run: str) -> List[List[Tuple[str, bool]]]:
-    """Every reading of a digit run as literal digits and character codes (codes of non-digits only)."""
-    results: List[List[Tuple[str, bool]]] = []
-    memo: Dict[int, List[List[Tuple[str, bool]]]] = {}
-
-    def walk(i: int) -> List[List[Tuple[str, bool]]]:
-        if i == len(run):
-            return [[]]
-        if i in memo:
-            return memo[i]
-        found: List[List[Tuple[str, bool]]] = []
-        for rest in walk(i + 1):
-            found.append([(run[i], False)] + rest)
-        for width in (2, 3):
-            chunk = run[i:i + width]
-            if len(chunk) != width or chunk[0] == "0":
-                continue
-            value = int(chunk)
-            if (width == 2 and 32 <= value <= 99) or (width == 3 and 100 <= value <= 255):
-                if 0x30 <= value <= 0x39 or 0x61 <= value <= 0x7A or value in (0x2E, 0x2F, 0x5C, 0x7F):
-                    continue
-                for rest in walk(i + width):
-                    found.append([(chr(value) if value < 0x80 else f"\\x{value:02x}", True)] + rest)
-        memo[i] = found[:256]
-        return memo[i]
-
-    results = walk(0)
-    return results
+#: How a character of a reading is scored: a literal digit, or a code by what it stands for (``u2`` to ``u4``: a
+#: non-ASCII character, written as the codes of its two to four UTF-8 bytes).
+_LITERAL, _UPPER, _UNDERSCORE, _HYPHEN, _SPACE, _OTHER = "lit", "upper", "_", "-", "space", "other"
+_UTF8 = MappingProxyType({2: "u2", 3: "u3", 4: "u4"})
+_CLASS_KIND = MappingProxyType({_LITERAL: "digit", _UPPER: "upper", _UNDERSCORE: "other", _HYPHEN: "other",
+                                _SPACE: "other", _OTHER: "other", **{cls: "other" for cls in _UTF8.values()}})
+#: The score of a non-ASCII character: one per byte, as for a literal digit (so ``caf195169`` stays digits).
+_UTF8_SCORE = MappingProxyType({cls: float(size) for size, cls in _UTF8.items()})
+#: Codes that may start a module name: a letter (lower-case letters are never codes; any non-ASCII character is a
+#: letter to Nim).
+_IDENT_START = frozenset({_UPPER, *_UTF8.values()})
 
 
-def _score_reading(prev: str, reading: List[Tuple[str, bool]], nxt: str) -> float:
+def _class_of(c: str, coded: bool) -> str:
+    if not coded:
+        return _LITERAL
+    if "A" <= c <= "Z":
+        return _UPPER
+    if c == "_":
+        return _UNDERSCORE
+    if c == "-":
+        return _HYPHEN
+    if c >= "\x80":
+        return _UTF8[len(c.encode("utf-8"))]
+    return _SPACE if c == " " else _OTHER
+
+
+def _item_score(cls: str, before: str, after: str) -> float:
+    """Score of one character of class ``cls`` between characters of the kinds ``before`` and ``after``."""
+    if cls == _LITERAL:
+        return 1.0
+    if cls in _UTF8_SCORE:
+        return _UTF8_SCORE[cls]
+    if cls == _UPPER:
+        if after == "lower":
+            return 3.0
+        return _ACRONYM_SCORE if "upper" in (before, after) else 1.0
+    if cls in (_UNDERSCORE, _HYPHEN):
+        sides = (before, after)
+        words = all(k in ("lower", "upper") for k in sides)
+        word_and_number = all(k in ("lower", "upper", "digit") for k in sides) and sides != ("digit", "digit")
+        if words or word_and_number:
+            return 3.0  # between words, or a word and a number ("repr_v2", "my-project", "v_1")
+        return 0.5 if cls == _UNDERSCORE else 0.0
+    return 0.5 if cls == _SPACE else _CODE_SCORE_OTHER
+
+
+def _score_reading(prev: str, reading: List[Tuple[str, bool]], nxt: str, ident_start: bool = False) -> float:
+    """The score :func:`_best_reading` maximises: ``reading`` (``(character, is a code)`` items) between ``prev``
+    and ``nxt``; ``ident_start`` says the reading starts a module name."""
     score = 0.0
-    chars = [prev] + [c for c, _code in reading] + [nxt]
+    kinds = [_kind(prev)] + [_CLASS_KIND[_class_of(c, coded)] for c, coded in reading] + [_kind(nxt)]
     for index, (c, coded) in enumerate(reading, start=1):
-        before, after = chars[index - 1], chars[index + 1]
-        if not coded:
-            score += 1.0
-        elif "A" <= c <= "Z":
-            score += 3.0 if _kind(after) == "lower" else (2.0 if _kind(after) == "upper" or
-                                                            _kind(before) == "upper" else 1.0)
-        elif c in "_-":
-            sides = (_kind(before), _kind(after))
-            words = all(k in ("lower", "upper") for k in sides)
-            word_and_number = all(k in ("lower", "upper", "digit") for k in sides) and sides != ("digit", "digit")
-            if words or word_and_number:
-                score += 3.0  # between words, or a word and a number ("repr_v2", "my-project", "v_1")
-            else:
-                score += 0.5 if c == "_" else 0.0
-        elif c.startswith("\\x"):
-            score += 1.0
-        elif c == " ":
-            score += 0.5
-        else:
-            score += _CODE_SCORE_OTHER
+        score += _item_score(_class_of(c, coded), kinds[index - 1], kinds[index + 1])
+    if ident_start and reading and _class_of(*reading[0]) not in _IDENT_START:
+        score -= _IDENT_START_COST
     return score
+
+
+def _utf8_codes(run: str, i: int) -> Optional[Tuple[int, str]]:
+    """``(end, character)`` of a UTF-8 sequence written as three-digit codes at ``i`` of ``run``, or ``None``.
+
+    Only a lead byte and its continuation bytes together are a character:
+    a reading never holds a stray byte, so it is always valid UTF-8.
+    """
+    raw = bytearray()
+    position = i
+    while position + 3 <= len(run):
+        chunk = run[position:position + 3]
+        if chunk[0] == "0" or not 128 <= int(chunk) <= 255:
+            break
+        raw.append(int(chunk))
+        position += 3
+        lead = raw[0]
+        if not 0xC2 <= lead <= 0xF4 or (len(raw) > 1 and not 0x80 <= raw[-1] <= 0xBF):
+            return None
+        if len(raw) == (2 if lead < 0xE0 else 3 if lead < 0xF0 else 4):
+            try:
+                return position, raw.decode("utf-8")
+            except UnicodeDecodeError:  # an overlong form, a surrogate or a value above U+10FFFF
+                return None
+    return None
+
+
+def _run_items(run: str, i: int) -> List[Tuple[int, int, str, bool]]:
+    """``(choice, end, character, is a code)`` for each way to read ``run`` at ``i``: the literal digit first, then
+    a two-digit code, then a three-digit code or a UTF-8 sequence of them (codes of digits, lower-case letters
+    and separators do not occur)."""
+    items = [(0, i + 1, run[i], False)]
+    for choice, width in ((1, 2), (2, 3)):
+        chunk = run[i:i + width]
+        if len(chunk) != width or chunk[0] == "0":
+            continue
+        value = int(chunk)
+        if width == 3 and value >= 0x80:
+            sequence = _utf8_codes(run, i)
+            if sequence is not None:
+                items.append((choice, sequence[0], sequence[1], True))
+        elif (width == 2 and 32 <= value <= 99) or (width == 3 and 100 <= value <= 127):
+            if 0x30 <= value <= 0x39 or 0x61 <= value <= 0x7A or value in (0x2E, 0x2F, 0x5C, 0x7F):
+                continue
+            items.append((choice, i + width, chr(value), True))
+    return items
+
+
+def _best_reading(run: str, prev: str, nxt: str, ident_start: bool) -> str:
+    """The reading of the digit ``run`` with the highest :func:`_score_reading`, by dynamic programming.
+
+    A character's score depends only on the kinds of its neighbours, so the
+    best partial reading is kept per (position, class of the last character,
+    kind before it): the work grows linearly with the run, where listing
+    every reading grows exponentially.  Of equally good readings the one
+    that reads literal digits earliest wins (the order of the choices).
+    """
+    # layers[position][(class of the last character, kind before it)] = (minus the score without the last
+    # character's own score, choices, characters): the smallest entry is the best (highest score, then the
+    # earliest literal digits).  The class "" stands for the character before the run.
+    layers: List[Dict[Tuple[str, str], Tuple[float, Tuple[int, ...], Tuple[str, ...]]]] = [
+        {} for _ in range(len(run) + 1)]
+    layers[0][("", _kind(prev))] = (0.0, (), ())
+    for position in range(len(run)):
+        for (cls, before), (cost, choices, chars) in layers[position].items():
+            last_kind = _CLASS_KIND[cls] if cls else before
+            for choice, end, char, coded in _run_items(run, position):
+                item = _class_of(char, coded)
+                if cls:
+                    cost_here = cost - _item_score(cls, before, _CLASS_KIND[item])
+                else:
+                    cost_here = cost + (_IDENT_START_COST if ident_start and item not in _IDENT_START else 0.0)
+                candidate = (cost_here, choices + (choice,), chars + (char,))
+                key = (item, last_kind)
+                old = layers[end].get(key)
+                if old is None or candidate[:2] < old[:2]:
+                    layers[end][key] = candidate
+        layers[position] = {}  # never read again
+    next_kind = _kind(nxt)
+    finals = [(cost - _item_score(cls, before, next_kind), choices, chars)
+              for (cls, before), (cost, choices, chars) in layers[len(run)].items()]
+    return "".join(min(finals, key=lambda final: final[:2])[2])
 
 
 def decode_unique_digits(text: str) -> str:
     """Decode a unique module name written by Nim 2.2 or later (digits kept).
 
     Digit runs are ambiguous (``83hapes`` is ``Shapes``, ``util2`` is
-    ``util2``, ``repr95v2`` is ``repr_v2``), so each run is read in the way
-    that scores best: an upper-case letter before a lower-case one, ``_``
-    and ``-`` between letters or digits, otherwise literal digits.  Raises
-    :class:`ParseError` if ``text`` is not a unique module name.
+    ``util2``, ``repr95v2`` is ``repr_v2``, ``7284848083erver`` is
+    ``HTTPServer``), so each run is read in the way that scores best: an
+    upper-case letter before a lower-case one or next to another upper-case
+    one, ``_`` and ``-`` between letters or digits, otherwise literal
+    digits; the module name (the last component) starts with a letter.
+    Raises :class:`ParseError` if ``text`` is not a unique module name.
     """
     if not is_unique_name(text):
         raise ParseError(f"not a unique module name: {text[:40]!r}")
@@ -248,22 +341,11 @@ def decode_unique_digits(text: str) -> str:
             if len(run) > _MAX_DIGIT_RUN:
                 parts.append(run)
             else:
-                best = max(_digits_run_options(run), key=lambda reading: _score_reading(prev, reading, nxt))
-                parts.append("".join(ch for ch, _coded in best))
+                # the run starts the module name: the last component, which must be an identifier
+                ident_start = prev in ("", "/") and "Z" not in text[j:]
+                parts.append(_best_reading(run, prev, nxt, ident_start))
             i = j
-    joined = "".join(parts)
-    if "\\x" in joined:
-        raw = bytearray()
-        k = 0
-        while k < len(joined):
-            if joined.startswith("\\x", k) and k + 4 <= len(joined):
-                raw.append(int(joined[k + 2:k + 4], 16))
-                k += 4
-            else:
-                raw += joined[k].encode("utf-8")
-                k += 1
-        return _finish(raw)
-    return joined
+    return "".join(parts)
 
 
 def decode_unique(text: str, style: Optional[str] = None) -> str:
@@ -605,7 +687,9 @@ def simplify(raw: str, *, prefix: Optional[str] = None, unique: bool = False) ->
             return made(CATEGORY_STDLIB, parts[index + 1:])
     joined = "/".join(parts)
     if unique or prefix == "@p":
-        if joined in STDLIB_MODULES or parts[0] in STDLIB_DIRS:
+        # a single component is the module file itself: no module of lib/ is named like one of its directories
+        # (core, js, windows, ...) except the ones STDLIB_MODULES lists, so "core" alone is a project's core.nim
+        if joined in STDLIB_MODULES or (len(parts) > 1 and parts[0] in STDLIB_DIRS):
             return made(CATEGORY_STDLIB, parts)
         if prefix == "@p" and len(parts) == 1 and parts[0] in STDLIB_BY_NAME:
             # relative to one of the library's own search paths (lib/pure, lib/std, ...)

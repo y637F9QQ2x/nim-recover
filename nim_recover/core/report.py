@@ -19,6 +19,7 @@ __all__ = [
 ]
 
 Cancelled = Optional[Callable[[], bool]]
+Progress = Optional[Callable[[str], None]]
 
 #: Longest symbol name given to Binary Ninja.
 MAX_NAME = 1024
@@ -251,19 +252,38 @@ def _type_info_dict(info: TypeInfo) -> Dict[str, object]:
             "destructor": info.destructor, "trace": info.trace, "display": info.display}
 
 
-def _string_items(strings: StringScan, cancelled: Cancelled) -> List[Dict[str, object]]:
+#: Bytes of string literals the export describes between two polls of ``cancelled`` (a large literal is also
+#: polled while it is described).
+_POLL_BYTES = 1 << 16
+#: The export reports its progress every this many literals (and before every large one).
+_PROGRESS_EVERY = 1024
+
+
+def _string_items(strings: StringScan, cancelled: Cancelled, progress: Progress) -> List[Dict[str, object]]:
     items: List[Dict[str, object]] = []
+    total = len(strings.strings)
+    described = 0  # bytes described since the last poll
     for index, s in enumerate(strings.strings):
-        if index % 64 == 0 and cancelled is not None and cancelled():
-            raise AnalysisCancelled("export cancelled")  # a literal can be tens of megabytes
+        if index % 64 == 0 or described >= _POLL_BYTES:
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled("export cancelled")  # a literal can be tens of megabytes
+            described = 0
+        if progress is not None and (index % _PROGRESS_EVERY == 0 or s.length >= _POLL_BYTES):
+            progress(f"Exporting string literals ({index + 1}/{total})")
         items.append({"address": s.address, "kind": s.kind, "length": s.length, "data_address": s.data_address,
-                      "value": describe_value(s.value), "refs": list(s.refs)})
+                      "value": describe_value(s.value, cancelled=cancelled), "refs": list(s.refs)})
+        described += s.length
     return items
 
 
-def export(analysis: NimAnalysis, cancelled: Cancelled = None) -> Dict[str, object]:
-    """Everything in the analysis as JSON-compatible data; ``cancelled`` is polled every 64 string literals and
-    stops the export with :class:`~.errors.AnalysisCancelled`."""
+def export(analysis: NimAnalysis, cancelled: Cancelled = None, progress: Progress = None) -> Dict[str, object]:
+    """Everything in the analysis as JSON-compatible data.
+
+    ``cancelled`` is polled every 64 string literals, after every 64 KiB of
+    literals and while a large literal is described; it stops the export
+    with :class:`~.errors.AnalysisCancelled`.  ``progress`` receives a line
+    of text now and then while the literals are described.
+    """
     d = analysis.detection
     h = analysis.hints
     strings = analysis.strings
@@ -281,7 +301,8 @@ def export(analysis: NimAnalysis, cancelled: Cancelled = None) -> Dict[str, obje
                      "functions": list(m.functions), "data": list(m.data), "init": list(m.init)}
                     for m in analysis.modules],
         "strings": None if strings is None else {
-            "kind": strings.kind, "truncated": strings.truncated, "items": _string_items(strings, cancelled)},
+            "kind": strings.kind, "truncated": strings.truncated,
+            "items": _string_items(strings, cancelled, progress)},
         "type_chains": [{"address": n.address, "text": n.text, "types": [t.qualified for t in n.chain]}
                         for n in analysis.chains],
         "type_infos": [_type_info_dict(i) for i in analysis.type_infos],

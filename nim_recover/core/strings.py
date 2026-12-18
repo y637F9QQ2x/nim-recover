@@ -175,13 +175,24 @@ _UTF8_SEQUENCE = re.compile(rb"[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]
                             rb"|\xf4[\x80-\x8f][\x80-\xbf]{2}")
 
 
-def _translate(text: str, table) -> str:
+def _poll(cancelled: Cancelled) -> None:
+    if cancelled is not None and cancelled():
+        raise AnalysisCancelled("describing a string literal was cancelled")
+
+
+def _translate(text: str, table, cancelled: Cancelled = None) -> str:
     """``text.translate(table)`` in slices of :data:`_DESCRIBE_WINDOW` characters (linear in the length).
 
     The tables map single code points, so a slice may end anywhere.
+    ``cancelled`` is polled before every slice after the first.
     """
     window = _DESCRIBE_WINDOW
-    return "".join(text[i:i + window].translate(table) for i in range(0, len(text), window))
+    pieces = []
+    for i in range(0, len(text), window):
+        if i:
+            _poll(cancelled)
+        pieces.append(text[i:i + window].translate(table))
+    return "".join(pieces)
 
 
 def _utf8_sequences(value: bytes) -> Iterator["re.Match[bytes]"]:
@@ -208,7 +219,7 @@ def _utf8_sequences(value: bytes) -> Iterator["re.Match[bytes]"]:
         position = resume
 
 
-def describe_value(value: bytes, limit: int = 0) -> str:
+def describe_value(value: bytes, limit: int = 0, *, cancelled: Cancelled = None) -> str:
     """``value`` as text: UTF-8 where valid, other bytes as escapes (``\\n``, ``\\xNN``); cut at ``limit`` if set.
 
     A backslash is written ``\\\\``, so every escape can be told from the
@@ -216,23 +227,30 @@ def describe_value(value: bytes, limit: int = 0) -> str:
     expression rather than byte by byte in Python: a literal can be tens of
     megabytes (``staticRead``).  Both run on slices of a bounded length, so
     the time grows linearly with the literal and no single call holds the
-    interpreter for long.
+    interpreter for long.  ``cancelled`` is polled after about every
+    :data:`_DESCRIBE_WINDOW` bytes and stops the work with
+    :class:`~.errors.AnalysisCancelled` (a short literal is never polled).
     """
     if limit and len(value) > limit:
         value = value[:limit]
     value = bytes(value)
     try:
-        return _translate(value.decode("utf-8"), _TEXT_ESCAPES)
+        return _translate(value.decode("utf-8"), _TEXT_ESCAPES, cancelled)
     except UnicodeDecodeError:
         pass
     out: List[str] = []
     pos = 0
+    poll_at = _DESCRIBE_WINDOW  # the Python loop over the sequences is the slow part: poll as it advances
     for match in _utf8_sequences(value):
-        if match.start() > pos:
-            out.append(_translate(value[pos:match.start()].decode("latin-1"), _BYTE_ESCAPES))
+        start = match.start()
+        if start > pos:
+            out.append(_translate(value[pos:start].decode("latin-1"), _BYTE_ESCAPES, cancelled))
         out.append(match.group().decode("utf-8"))
         pos = match.end()
-    out.append(_translate(value[pos:].decode("latin-1"), _BYTE_ESCAPES))
+        if pos >= poll_at:
+            _poll(cancelled)
+            poll_at = pos + _DESCRIBE_WINDOW
+    out.append(_translate(value[pos:].decode("latin-1"), _BYTE_ESCAPES, cancelled))
     return "".join(out)
 
 

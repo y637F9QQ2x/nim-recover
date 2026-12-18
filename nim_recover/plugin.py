@@ -401,8 +401,9 @@ class ExportTask(_Task):
 
     def _run(self) -> None:
         analysis = self._analysis(self.options)
-        data = export(analysis, cancelled=self._cancelled)
+        data = export(analysis, cancelled=self._cancelled, progress=self._progress)
         data["file"] = _file_name(self.bv)
+        self._progress("Encoding the export")
         blocks = self._encode(data)
         del data
         target = Path(self.path)
@@ -420,27 +421,57 @@ class ExportTask(_Task):
         self.completed = True
 
     _BLOCK_CHARS = 1 << 20
+    #: Characters of a long string value that one JSON-escaping call covers.
+    _SLICE_CHARS = 1 << 16
 
     def _encode(self, data: dict) -> list:
         """``json.dumps(data, indent=1, ensure_ascii=False)`` as a list of blocks of about 1 MiB characters.
 
         The text is built once (no concatenated or encoded copy of the whole
-        document), and cancellation is polled while it is built.
+        document), and cancellation is polled while it is built.  A string
+        literal's value can be tens of millions of characters: the encoder
+        gets a short placeholder instead, and the value is escaped here slice
+        by slice (JSON escapes each character on its own, so the slices join
+        up), so that no single escaping call, join or write covers more than
+        about a block.
         """
         encoder = json.JSONEncoder(indent=1, ensure_ascii=False)
+        long_values: Dict[str, str] = {}
+        strings = data.get("strings")
+        for index, item in enumerate(strings["items"] if isinstance(strings, dict) else ()):
+            value = item.get("value")
+            if isinstance(value, str) and len(value) > self._SLICE_CHARS:
+                # no other text of the export holds a NUL (describe_value escapes it; names and paths are C
+                # strings), so this placeholder's encoded form is a chunk of its own that nothing else yields
+                placeholder = f"\0nim-recover-value-{index}\0"
+                long_values[encoder.encode(placeholder)] = value
+                item["value"] = placeholder
         blocks = []
         pending = []
         size = 0
-        for count, chunk in enumerate(encoder.iterencode(data)):
+
+        def add(chunk: str) -> None:
+            nonlocal pending, size
             pending.append(chunk)
             size += len(chunk)
-            if size >= self._BLOCK_CHARS or count & 0xFFFF == 0xFFFF:
+            if size >= self._BLOCK_CHARS:
                 if self._cancelled():
                     raise AnalysisCancelled("export cancelled")
-                if size >= self._BLOCK_CHARS:
-                    blocks.append("".join(pending))
-                    pending = []
-                    size = 0
+                blocks.append("".join(pending))
+                pending = []
+                size = 0
+
+        for count, chunk in enumerate(encoder.iterencode(data)):
+            value = long_values.pop(chunk, None) if long_values else None
+            if value is None:
+                add(chunk)
+            else:
+                add('"')
+                for start in range(0, len(value), self._SLICE_CHARS):
+                    add(encoder.encode(value[start:start + self._SLICE_CHARS])[1:-1])
+                add('"')
+            if count & 0xFFFF == 0xFFFF and self._cancelled():
+                raise AnalysisCancelled("export cancelled")
         blocks.append("".join(pending))
         return blocks
 

@@ -16,8 +16,8 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
-from .demangle import (KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_MAIN, KIND_PROC, KIND_RUNTIME, SCHEME_ITANIUM,
-                       SCHEME_V16, SCHEME_V24, NimSymbol, demangle)
+from .demangle import (KIND_DATINIT, KIND_HCRINIT, KIND_INIT, KIND_MAIN, KIND_PROC, KIND_RUNTIME, MAX_SYMBOL,
+                       SCHEME_ITANIUM, SCHEME_V16, SCHEME_V160, SCHEME_V24, NimSymbol, demangle)
 from .detect import BuildHints, Detection, build_hints, detect, find_markers, version_from_path
 from .errors import AnalysisCancelled, ParseError
 from .image import MemoryImage
@@ -184,13 +184,37 @@ def _infer_style(results: Sequence[Tuple[SymbolInput, NimSymbol]]) -> Tuple[Opti
     return style, reasons
 
 
-def _wants_160(symbols: Sequence[SymbolInput], results: Sequence[Tuple[SymbolInput, NimSymbol]]) -> bool:
-    """Nim 1.6.0 names (``name_module_N``) are plausible: no other form, several hits on library modules."""
-    if any(s.scheme in (SCHEME_V16, SCHEME_V24) for _i, s in results):
-        return False
+def _wants_160(symbols: Sequence[SymbolInput], results: Sequence[Tuple[SymbolInput, NimSymbol]],
+               cancelled: Cancelled = None) -> bool:
+    """Nim 1.6.0 names (``name_module_N``) are plausible: no other form, several hits on library modules.
+
+    A name of the 1.6.2+ form without the ``u`` marker whose 1.6.0 reading
+    is a mangled operator or hook (``dollar__main_7``) is no evidence
+    against 1.6.0: that is how 1.6.0 writes ``$`` of module ``main``.  Each
+    distinct name is looked at once, and ``cancelled`` is polled throughout.
+    """
+    older: Dict[str, bool] = {}
+    for item, symbol in results:
+        if symbol.scheme == SCHEME_V24 or symbol.scheme == SCHEME_V16 and symbol.counter.startswith("u"):
+            return False
+        if symbol.scheme != SCHEME_V16:
+            continue
+        if item.name not in older:
+            _check(cancelled)  # a crafted symbol can take a large fraction of a second to decode
+            reading = demangle(item.name, allow_160=True)
+            older[item.name] = reading is not None and reading.scheme == SCHEME_V160
+        if not older[item.name]:
+            return False
     hits = 0
-    for item in symbols:
-        match = _V160_HINT.match(item.name)
+    seen: Set[str] = set()
+    for index, item in enumerate(symbols):
+        if index & 0xFFF == 0:
+            _check(cancelled)
+        name = item.name
+        if not isinstance(name, str) or len(name) > MAX_SYMBOL or name in seen:
+            continue
+        seen.add(name)
+        match = _V160_HINT.match(name)
         if match is None:
             continue
         try:
@@ -332,7 +356,7 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
             progress(f"Demangling {len(symbols)} symbols")
         first = _demangle_all(symbols, None, False, cancelled)
         style, style_reasons = _infer_style(first)
-        allow_160 = options.allow_160 if options.allow_160 is not None else _wants_160(symbols, first)
+        allow_160 = options.allow_160 if options.allow_160 is not None else _wants_160(symbols, first, cancelled)
         if allow_160:
             warnings.append("names are read in the Nim 1.6.0 form (name_module_N) as well")
         results = _demangle_all(symbols, style, allow_160, cancelled) if style is not None or allow_160 else first

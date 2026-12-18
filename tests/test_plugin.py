@@ -472,14 +472,92 @@ def test_export_text_is_unchanged_and_encoding_polls_cancellation(view, tmp_path
     late = tmp_path / "late.json"
     task = plugin.ExportTask(view, str(late))
 
-    def export_then_cancel(analysis, cancelled=None):
-        result = real(analysis, cancelled=cancelled)
+    def export_then_cancel(analysis, cancelled=None, **options):
+        result = real(analysis, cancelled=cancelled, **options)
         task.cancel()
         return result
 
     monkeypatch.setattr(plugin, "export", export_then_cancel)
     plugin._launch(view, task)
     assert not task.completed and not late.exists() and not plugin._RUNNING
+
+
+def _cache_a_large_literal(view, size):
+    """Cache an analysis of ``view`` whose only string literal is ``size`` bytes that are not UTF-8."""
+    from nim_recover.core.image import MemoryImage, Region
+    from nim_recover.core.recover import SymbolInput, analyze
+
+    value = (b"\xc3\xa9\xff\\" * (size // 4 + 1))[:size]
+    analysis = analyze(MemoryImage([Region(0x100000, v2(value))]), [SymbolInput(0x1000, "NimMain")])
+    assert [s.length for s in analysis.strings.strings] == [size]
+    plugin._cache(view, analysis, plugin.Options().max_strings)
+    return value
+
+
+def test_export_writes_a_large_literal_in_bounded_pieces(view, tmp_path, monkeypatch):
+    """The JSON encoder escaped a literal's whole text in one call (about 1 s with the GIL held for 64 MiB), and
+    that text became one block to join and write."""
+    import json.encoder
+
+    from nim_recover.core.strings import describe_value
+
+    value = _cache_a_large_literal(view, 4 << 20)
+    escaped = []
+    real_escape = json.encoder.encode_basestring
+
+    def recording(text):
+        escaped.append(len(text))
+        return real_escape(text)
+
+    target = tmp_path / "big.json"
+    task = plugin.ExportTask(view, str(target))
+    blocks = []
+    real_encode = task._encode
+
+    def encode(data):
+        blocks.extend(real_encode(data))
+        return blocks
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json.encoder, "encode_basestring", recording)
+        patch.setattr(task, "_encode", encode)
+        plugin._launch(view, task)
+    assert task.completed
+    text = describe_value(value)
+    assert len(text) > 4 * plugin.ExportTask._BLOCK_CHARS
+    assert max(escaped) <= plugin.ExportTask._SLICE_CHARS
+    # every block ends at the first piece that reaches the block size: at most one escaped slice (backslashes
+    # doubled) past it
+    assert len(blocks) > 4 and max(len(b) for b in blocks) < plugin.ExportTask._BLOCK_CHARS + \
+        2 * plugin.ExportTask._SLICE_CHARS
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data["strings"]["items"][0]["value"] == text and data["file"] == "agent.bin"
+    reference = plugin.export(plugin.cached_analysis(view))
+    reference["file"] = "agent.bin"
+    assert target.read_text(encoding="utf-8") == json.dumps(reference, indent=1, ensure_ascii=False) + "\n"
+
+
+def test_export_task_reports_progress_and_cancels_inside_a_large_literal(view, tmp_path, monkeypatch):
+    _cache_a_large_literal(view, 1 << 20)
+    target = tmp_path / "out.json"
+    task = plugin.ExportTask(view, str(target))
+    seen = []
+    monkeypatch.setattr(task, "_progress", seen.append)
+    plugin._launch(view, task)
+    assert task.completed and seen == ["Exporting string literals (1/1)", "Encoding the export"]
+
+    late = tmp_path / "late.json"
+    task = plugin.ExportTask(view, str(late))
+    polls = {"n": 0}
+
+    def cancelled():
+        polls["n"] += 1
+        return polls["n"] >= 2       # the first poll is before the literal: the second is while describing it
+
+    monkeypatch.setattr(task, "_cancelled", cancelled)
+    plugin._launch(view, task)
+    assert not task.completed and not late.exists() and polls["n"] == 2 and not plugin._RUNNING
+    assert any("cancelled; nothing was changed" in t for _l, t, _g in bn.LOG)
 
 
 def test_busy_view_skips_the_automatic_run_without_a_message_box(view):
