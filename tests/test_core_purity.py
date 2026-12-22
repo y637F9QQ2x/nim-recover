@@ -25,7 +25,10 @@ MUTABLE_FACTORIES = {"list", "dict", "set", "bytearray", "defaultdict", "Ordered
 
 def forbidden_os_name(name):
     return name in FORBIDDEN_OS or name.startswith(("exec", "spawn"))
-FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs"}
+FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs",
+                    # added in Python 3.11
+                    "Never", "LiteralString", "assert_never", "assert_type", "reveal_type", "Required", "NotRequired",
+                    "Unpack", "TypeVarTuple", "dataclass_transform"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
 
 
@@ -181,3 +184,53 @@ def test_no_invisible_or_bidi_characters_in_sources(path):
     text = path.read_text(encoding="utf-8")
     bad = [(i, hex(ord(c))) for i, c in enumerate(text) if unicodedata.category(c) == "Cf"]
     assert not bad, bad
+
+
+@pytest.mark.parametrize("path", TESTS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_tests_parse_with_python_3_10_grammar(path):
+    """The tests and the fake Binary Ninja run on Python 3.10 too."""
+    tree = parse(path)
+    assert not [type(n).__name__ for n in ast.walk(tree) if type(n).__name__ in POST_310_NODES]
+
+
+def post_310_library_uses(tree):
+    """Uses of names the standard library gained after Python 3.10 (``typing.Self``, ``datetime.UTC``, ...).
+
+    With ``from __future__ import annotations`` an annotation is never
+    evaluated, so a 3.11 name in one passes a Python 3.10 test run silently.
+    """
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "typing":
+            found += [f"typing.{a.name}" for a in node.names if a.name in FORBIDDEN_TYPING]
+        elif isinstance(node, ast.ImportFrom) and node.module == "datetime":
+            found += [f"datetime.{a.name}" for a in node.names if a.name == "UTC"]
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "typing" and node.attr in FORBIDDEN_TYPING:
+                found.append(f"typing.{node.attr}")
+            elif node.value.id == "datetime" and node.attr == "UTC":
+                found.append("datetime.UTC")
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            found += [name for name in names if name.split(".")[0] == "tomllib"]
+    return found
+
+
+@pytest.mark.parametrize("path", SOURCES + TESTS + [ENTRY], ids=lambda p: str(p.relative_to(ROOT)))
+def test_no_names_added_to_the_standard_library_after_python_3_10(path):
+    assert not post_310_library_uses(parse(path)), path.name
+
+
+@pytest.mark.parametrize("source", [
+    "from typing import Never", "from typing import Self", "import typing\nx: typing.Self",
+    "import typing\ndef f() -> typing.LiteralString: ...", "from typing import assert_never",
+    "import datetime\ndatetime.UTC", "from datetime import UTC", "import tomllib", "from tomllib import loads",
+    "import typing\ntyping.reveal_type(1)",
+])
+def test_the_post_310_check_catches_every_form(source):
+    assert post_310_library_uses(ast.parse(source))
+
+
+def test_the_post_310_check_accepts_names_python_3_10_has():
+    source = "import typing, datetime\nfrom typing import Optional, Dict\nx: typing.Optional[int]\ndatetime.timezone.utc"
+    assert not post_310_library_uses(ast.parse(source))

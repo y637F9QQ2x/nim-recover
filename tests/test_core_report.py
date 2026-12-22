@@ -332,3 +332,32 @@ def test_plaintext_report_lists_the_nti_type_names():
     assert "  0x9000  dog:objecttype  (refc NTI symbol)" in text
     only_nti = analyze(MemoryImage(), [SymbolInput(0x9000, "NTIdog58objecttype__zN9aj4N7MKAZ9ahJemRf7HsA_", False)])
     assert "Type information:" in plaintext_report(only_nti, "t")
+
+
+def test_read_state_defaults_the_truncation_flags_of_older_summaries():
+    """Summaries stored before the *_truncated keys existed read them as false; stored values are kept."""
+    summary = metadata_summary(_analysis())
+    older = {k: v for k, v in summary.items() if not k.endswith("_truncated")}
+    state = read_state(older)
+    assert state == summary
+    assert state["strings_truncated"] is False and state["type_chains_truncated"] is False
+    assert state["type_infos_truncated"] is False
+    flagged = dict(summary, strings_truncated=True, type_chains_truncated=True, type_infos_truncated=True)
+    assert read_state(flagged) == flagged
+    assert read_state(dict(summary, strings_truncated="yes", type_infos_truncated=1))["strings_truncated"] is False
+    assert read_state(dict(summary, type_infos_truncated=1))["type_infos_truncated"] is False
+
+
+def test_merge_state_carries_the_truncation_flags_with_their_part():
+    from nim_recover.core.report import merge_state
+
+    previous = dict(metadata_summary(_analysis()), strings_truncated=True, type_chains_truncated=True,
+                    type_infos_truncated=True, decoded=["rtti", "strings", "symbols"])
+    current = dict(metadata_summary(_analysis()), decoded=["symbols"])
+    merged = merge_state(previous, current)
+    assert merged["strings_truncated"] is True and merged["type_chains_truncated"] is True
+    assert merged["type_infos_truncated"] is True
+    redone = dict(metadata_summary(_analysis()), decoded=["rtti", "strings"])
+    merged = merge_state(previous, redone)
+    assert merged["strings_truncated"] is False and merged["type_chains_truncated"] is False
+    assert merged["type_infos_truncated"] is False

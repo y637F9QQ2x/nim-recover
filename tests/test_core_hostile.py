@@ -842,3 +842,53 @@ def test_capped_string_counts_say_at_least():
     assert "| String literals | at least 2 (NimStringV2)" in markdown_report(cut, "t")
     whole = analyze(image, (), RecoverOptions(max_strings=6))
     assert not whole.strings.truncated and "| String literals | 6 (NimStringV2)" in markdown_report(whole, "t")
+
+
+def test_capped_string_literal_headings_say_at_least():
+    """The summary row said "at least N" but the String literals heading printed the exact-looking N."""
+    from test_core_strings import v2
+    blob = b"".join(v2(f"text {i}") for i in range(6))
+    image = MemoryImage([Region(0x1000, blob)])
+    cut = analyze(image, (), RecoverOptions(max_strings=2))
+    assert "## String literals (at least 2)" in markdown_report(cut, "t")
+    assert "\nString literals (at least 2):\n" in plaintext_report(cut, "t")
+    whole = analyze(image, (), RecoverOptions(max_strings=6))
+    assert "## String literals (6)" in markdown_report(whole, "t")
+    assert "\nString literals (6):\n" in plaintext_report(whole, "t")
+    assert "at least" not in markdown_report(whole, "t") and "at least" not in plaintext_report(whole, "t")
+
+
+def test_metadata_summary_flags_counts_a_cap_cut(monkeypatch):
+    """The stored summary gave capped counts that looked exact."""
+    from nim_recover.core.report import metadata_summary, read_state
+    from test_core_strings import v2
+    strings = MemoryImage([Region(0x1000, b"".join(v2(f"text {i}") for i in range(6)))])
+    cut = metadata_summary(analyze(strings, (), RecoverOptions(max_strings=2)))
+    assert cut["strings"] == 2 and cut["strings_truncated"] is True
+    whole = metadata_summary(analyze(strings, (), RecoverOptions(max_strings=6)))
+    assert whole["strings"] == 6 and whole["strings_truncated"] is False
+    assert metadata_summary(analyze(strings, (), RecoverOptions(strings=False)))["strings_truncated"] is False
+    assert read_state(cut) == cut and read_state(whole) == whole
+
+    chains = MemoryImage([Region(0x1000, _minimal_chains(3))])
+    monkeypatch.setattr(recover_module, "MAX_TYPE_CHAINS", 3)
+    exact = metadata_summary(analyze(chains, options=RecoverOptions(strings=False)))
+    assert exact["type_chains"] == 3 and exact["type_chains_truncated"] is False
+    monkeypatch.setattr(recover_module, "MAX_TYPE_CHAINS", 2)
+    capped = metadata_summary(analyze(chains, options=RecoverOptions(strings=False)))
+    assert capped["type_chains"] == 2 and capped["type_chains_truncated"] is True
+
+    layout = rtti.type_info_layout(8)
+    record = bytearray(layout["end"])
+    record[layout["size"]:layout["size"] + 8] = (64).to_bytes(8, "little")
+    record[layout["align"]:layout["align"] + 2] = (8).to_bytes(2, "little")
+    record[layout["name"]:layout["name"] + 8] = (0x900).to_bytes(8, "little")
+    infos = MemoryImage([Region(0x100, bytes(record) * 3), Region(0x900, b"RootObj\0")])
+    monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 3)
+    exact = metadata_summary(analyze(infos, options=RecoverOptions(strings=False)))
+    assert exact["type_infos"] == 3 and exact["type_infos_truncated"] is False
+    monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 2)
+    capped = metadata_summary(analyze(infos, options=RecoverOptions(strings=False)))
+    assert capped["type_infos"] == 2 and capped["type_infos_truncated"] is True
+    for value in capped.values():
+        assert isinstance(value, (str, int, float, bool, list))

@@ -161,7 +161,10 @@ info["is_nim"], info["nim_version"], info["version_range"], info["memory"], info
 Keys: `format` (`"nim-recover-state"`), `version` (the layout of the summary,
 currently `1`), `is_nim`, `score`, `nim_version`, `version_range`, `memory`,
 `backend`, `symbols`, `modules`, `strings`, `string_kind`, `type_chains`,
-`type_infos`, `decoded`. Version 1.0.0 stored the same summary without
+`type_infos`, `decoded`, and `strings_truncated`, `type_chains_truncated`,
+`type_infos_truncated` (true when a limit cut the count before them short, so
+the count is a lower bound; a summary stored before these keys existed reads
+them as false). Version 1.0.0 stored the same summary without
 `format` and `version` under the key `nim_recover`. Such a database keeps its
 state: the plugin reads the old summary as version 0 and carries it over to
 the current layout, a view with either key counts as recovered for

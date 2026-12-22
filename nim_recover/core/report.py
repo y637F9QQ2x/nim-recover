@@ -198,7 +198,7 @@ def markdown_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[s
             out += ["", f"{len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export."]
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
-        out += ["", f"## String literals ({len(items)})", "", "| Address | Length | Value |", "|---|---:|---|"]
+        out += ["", f"## String literals ({_at_least(analysis.strings.truncated)}{len(items)})", "", "| Address | Length | Value |", "|---|---:|---|"]
         for item in items[:MAX_REPORT_STRINGS]:
             out.append(f"| {item.address:#x} | {item.length} | {_md(describe_value(item.value, 120))} |")
         if len(items) > MAX_REPORT_STRINGS:
@@ -238,7 +238,7 @@ def plaintext_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[
             out.append(f"  {len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export.")
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
-        out += ["", f"String literals ({len(items)}):"]
+        out += ["", f"String literals ({_at_least(analysis.strings.truncated)}{len(items)}):"]
         out += [f"  {i.address:#x}  {i.length:6d}  {describe_value(i.value, 120)}" for i in items[:MAX_REPORT_STRINGS]]
         if len(items) > MAX_REPORT_STRINGS:
             out.append(f"  {len(items) - MAX_REPORT_STRINGS} more literals are in the export.")
@@ -339,6 +339,10 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
 
     ``format`` and ``version`` (:data:`METADATA_FORMAT`, :data:`METADATA_VERSION`)
     identify the layout, so a later layout can be told from corrupt data.
+    ``strings_truncated``, ``type_chains_truncated`` and
+    ``type_infos_truncated`` are true when a cap cut the count before them
+    short (the count is then a lower bound).  They were added to version 1
+    of the layout; a summary without them reads them as false.
     """
     h = analysis.hints
     strings = analysis.strings
@@ -354,9 +358,12 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
         "symbols": len(analysis.entries),
         "modules": len(analysis.modules),
         "strings": len(strings.strings) if strings is not None else 0,
+        "strings_truncated": bool(strings.truncated) if strings is not None else False,
         "string_kind": strings.kind if strings is not None else "",
         "type_chains": len(analysis.chains),
+        "type_chains_truncated": bool(analysis.chains_truncated),
         "type_infos": len(analysis.type_infos),
+        "type_infos_truncated": bool(analysis.type_infos_truncated),
         "decoded": sorted(analysis.decoded),
     }
 
@@ -364,8 +371,8 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
 #: The summary fields each analysis part fills; the detection and build hints rest mostly on the symbols.
 _PART_FIELDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("symbols", ("symbols", "modules", "is_nim", "score", "nim_version", "version_range", "memory", "backend")),
-    ("strings", ("strings", "string_kind")),
-    ("rtti", ("type_chains", "type_infos")),
+    ("strings", ("strings", "strings_truncated", "string_kind")),
+    ("rtti", ("type_chains", "type_chains_truncated", "type_infos", "type_infos_truncated")),
 )
 
 
@@ -396,6 +403,7 @@ _STATE_FIELDS: Tuple[Tuple[str, type, object], ...] = (
     ("is_nim", bool, False), ("score", float, 0.0), ("nim_version", str, ""), ("version_range", str, ""),
     ("memory", str, ""), ("backend", str, ""), ("symbols", int, 0), ("modules", int, 0), ("strings", int, 0),
     ("string_kind", str, ""), ("type_chains", int, 0), ("type_infos", int, 0), ("decoded", list, None),
+    ("strings_truncated", bool, False), ("type_chains_truncated", bool, False), ("type_infos_truncated", bool, False),
 )
 
 
