@@ -172,12 +172,15 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
     """The data sections of ``bv`` as a :class:`MemoryImage` (with the code ranges, without code bytes).
 
     Only the bytes the file backs are read: zero-fill memory can hold no
-    literal, type name or source path.
+    literal, type name or source path.  A piece left out by ``max_bytes`` or
+    read short is logged at warn level and named in the image's
+    ``warnings``, which the analysis report and export repeat.
     """
     ptrsize, big_endian = view_arch(bv)
     data_spans, code = _spans(bv)
     backed = _backed_ranges(bv)
     regions: List[Region] = []
+    warnings: List[str] = []
     total = 0
     skipped = 0
     for start, end, name, writable in data_spans:
@@ -188,14 +191,22 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
         for lo, hi in pieces:
             length = hi - lo
             if total + length > max_bytes:
-                log("warn", f"the view is larger than {max_bytes:#x} bytes; {name or hex(lo)} is not analyzed")
+                text = (f"the view is larger than {max_bytes:#x} bytes; {name or hex(lo)} ({length:#x} bytes at "
+                        f"{lo:#x}) is not analyzed, so the analysis is partial")
+                log("warn", text)
+                warnings.append(text)
                 continue
             raw = bv.read(lo, length) or b""
+            if len(raw) < length:
+                text = (f"only {len(raw):#x} of {length:#x} bytes of {name or hex(lo)} at {lo:#x} could be read; "
+                        "the rest is not analyzed, so the analysis is partial")
+                log("warn", text)
+                warnings.append(text)
             total += len(raw)
             regions.append(Region(lo, bytes(raw), name, writable))
     if skipped:
         log("debug", f"{skipped:#x} bytes of zero-fill memory in data sections were not read")
-    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian, code=code)
+    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian, code=code, warnings=warnings)
 
 
 def view_symbols(bv) -> List[SymbolInput]:

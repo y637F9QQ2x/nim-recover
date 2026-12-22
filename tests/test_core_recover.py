@@ -145,7 +145,8 @@ def test_a_scan_stopped_by_its_candidate_cap_is_reported():
     image = MemoryImage([Region(0x1000, (1 << 62).to_bytes(8, "little") * 5000)])
     analysis = analyze(image, (), RecoverOptions(max_strings=1))
     assert analysis.strings.truncated and analysis.strings.strings == ()
-    assert "the string literal scan stopped at a limit" in analysis.warnings
+    assert ("the string literal scan stopped at a limit (cap reached); at least 0 string literals, more may "
+            "exist") in analysis.warnings
 
 
 def test_component_path():

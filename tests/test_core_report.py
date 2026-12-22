@@ -300,3 +300,35 @@ def test_merge_state_keeps_the_parts_only_an_earlier_run_decoded():
     assert merge_state(None, current) is current
     fresh = merge_state({"decoded": ["strings"], "strings": 1}, dict(current, decoded=["strings", "symbols"]))
     assert fresh["strings"] == 6 and fresh["decoded"] == ["strings", "symbols"]
+
+
+def test_reports_say_how_many_source_paths_and_literals_they_leave_out():
+    """Both reports cut the source paths at 200 without a word, and the plain text one cut the literals too."""
+    from nim_recover.core.report import MAX_REPORT_SOURCES
+    paths = b"".join(f"/srv/proj/src/m{i}.nim".encode() + b"\0" for i in range(MAX_REPORT_SOURCES + 3))
+    paths += b"\0" * (-len(paths) % 8)
+    blob = b"".join(v2(f"s{i}") for i in range(MAX_REPORT_STRINGS + 5))
+    analysis = analyze(MemoryImage([Region(0, RUNTIME + b"\0" * (-len(RUNTIME) % 8) + paths + blob)]), ())
+    # fatal.nim of the runtime strings is a source path as well
+    assert len(analysis.sources) == MAX_REPORT_SOURCES + 4 and len(analysis.strings.strings) >= MAX_REPORT_STRINGS + 5
+    listed = [s.path for s in analysis.sources[:MAX_REPORT_SOURCES]]
+    left_out = analysis.sources[MAX_REPORT_SOURCES].path
+    more = len(analysis.strings.strings) - MAX_REPORT_STRINGS
+    md = markdown_report(analysis, "t")
+    lines = md.splitlines()
+    assert all(f"- `{path}`" in lines for path in listed) and f"- `{left_out}`" not in lines
+    assert "\n\n4 more source paths are in the export.\n" in md
+    text = plaintext_report(analysis, "t")
+    lines = text.splitlines()
+    assert all(f"  {path}" in lines for path in listed) and f"  {left_out}" not in lines
+    assert "\n  4 more source paths are in the export.\n" in text
+    assert f"\n  {more} more literals are in the export.\n" in text
+    assert len(export(analysis)["source_paths"]) == MAX_REPORT_SOURCES + 4
+
+
+def test_plaintext_report_lists_the_nti_type_names():
+    """The plain text report left out the refc NTI type names that the Markdown report lists."""
+    text = plaintext_report(_analysis(), "t")
+    assert "  0x9000  dog:objecttype  (refc NTI symbol)" in text
+    only_nti = analyze(MemoryImage(), [SymbolInput(0x9000, "NTIdog58objecttype__zN9aj4N7MKAZ9ahJemRf7HsA_", False)])
+    assert "Type information:" in plaintext_report(only_nti, "t")

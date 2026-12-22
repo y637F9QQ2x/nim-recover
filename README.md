@@ -48,7 +48,7 @@ dependencies outside the standard library.
   that hold text (or that a `NimStringV2` constant points at) count, since
   the layout also matches binary data in large programs written in other
   languages, and a lone `PreMain`-like function name counts for little.
-- **Demangling** of every Nim naming scheme, following the compiler sources
+- **Demangling** of the Nim naming schemes listed below, following the compiler sources
   (`msgs.nim`, `modulegraphs.nim`, `ccgtypes.nim`, `ccgutils.nim`,
   `mangleutils.nim`, `modulepaths.nim`, `cgen.nim`):
 

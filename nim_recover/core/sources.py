@@ -19,10 +19,12 @@ from .image import MemoryImage, find_bytes
 from .modulename import CATEGORY_STDLIB, ModulePath, simplify
 from .strings import strlit_flag
 
-__all__ = ["MAX_HEADER_LENGTH", "MAX_PATH", "SourcePath", "find_source_paths", "path_spans"]
+__all__ = ["MAX_HEADER_LENGTH", "MAX_PATH", "MAX_SOURCE_PATHS", "SourcePath", "find_source_paths", "path_spans"]
 
 #: Longest path accepted.
 MAX_PATH = 1024
+#: Most distinct source paths the analysis keeps (:func:`~.recover.analyze` warns when there are more).
+MAX_SOURCE_PATHS = 10_000
 #: Longest string literal whose header word is stripped from a path at its start (a literal that starts with a
 #: source path, such as an assertion message, is short).  The cap keeps the byte of bits 16 to 23 of such a
 #: header word at 0 or 1, neither of them a path byte, so a word made of path bytes alone (``C:\A`` or ``Abcd``
@@ -153,19 +155,21 @@ def _literal_characters(image: MemoryImage, data: bytes, base: int, start: int, 
 
 
 def find_source_paths(image: MemoryImage, extra: Iterable[Tuple[int, bytes]] = (), cancelled: Cancelled = None,
-                      limit: int = 10_000) -> List[SourcePath]:
-    """The distinct ``.nim`` paths in the data regions (and in ``extra`` ``(address, bytes)`` strings).
+                      limit: int = MAX_SOURCE_PATHS) -> List[SourcePath]:
+    """The first ``limit`` distinct ``.nim`` paths in the data regions (and in ``extra`` ``(address, bytes)``
+    strings); the scan stops as soon as it has ``limit`` of them.
 
-    A path at the start of a string literal is read from the literal's
-    first character on, whatever byte order the header word has (see
-    :func:`_literal_characters`).
+    A caller that must tell whether paths were left out asks for one more
+    than it keeps (see :func:`~.recover.analyze`).  A path at the start of a
+    string literal is read from the literal's first character on, whatever
+    byte order the header word has (see :func:`_literal_characters`).
     """
     seen: Set[str] = set()
     found: List[SourcePath] = []
+    if limit <= 0:
+        return found
 
     def take(address: int, raw: bytes) -> None:
-        if len(found) >= limit:
-            return
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -198,9 +202,13 @@ def find_source_paths(image: MemoryImage, extra: Iterable[Tuple[int, bytes]] = (
                 raise AnalysisCancelled("source path scan cancelled")
             start = _literal_characters(image, data, region.start, start, end)
             take(region.start + start, data[start:end])
+            if len(found) >= limit:
+                return found
     for address, raw in extra:
         if raw.endswith(b".nim"):
             take(address, raw)
+            if len(found) >= limit:
+                return found
     return found
 
 

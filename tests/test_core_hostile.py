@@ -769,7 +769,8 @@ def test_analysis_reports_that_the_type_chains_were_cut():
     image = MemoryImage([Region(0x10000000, _minimal_chains(rtti.MAX_TYPE_CHAINS + 4096))])
     analysis = analyze(image)
     assert len(analysis.chains) == rtti.MAX_TYPE_CHAINS
-    assert f"only the first {rtti.MAX_TYPE_CHAINS} type chains are reported" in analysis.warnings
+    assert (f"at least {rtti.MAX_TYPE_CHAINS} type chains (cap reached); only the first {rtti.MAX_TYPE_CHAINS} "
+            "type chains are reported") in analysis.warnings
     md = markdown_report(analysis, "t")
     rows = [line for line in md.splitlines() if line.startswith("| 0x") and line.endswith("| b.c | b.c |")]
     assert len(rows) == MAX_REPORT_TYPES
@@ -792,4 +793,52 @@ def test_analysis_reports_that_the_type_information_records_were_cut(monkeypatch
     monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 2)
     cut = analyze(image, options=RecoverOptions(strings=False))
     assert [info.address for info in cut.type_infos] == [0x100, 0x100 + layout["end"]]
-    assert "only the first 2 type information records are reported" in cut.warnings
+    assert ("at least 2 type information records (cap reached); only the first 2 type information records "
+            "are reported") in cut.warnings
+
+
+def test_type_chain_and_info_caps_warn_only_when_records_were_left_out(monkeypatch):
+    """A binary with exactly the cap's number of chains or records got a false 'only the first N' warning."""
+    chains = MemoryImage([Region(0x1000, _minimal_chains(3))])
+    monkeypatch.setattr(recover_module, "MAX_TYPE_CHAINS", 3)
+    exact = analyze(chains, options=RecoverOptions(strings=False))
+    assert len(exact.chains) == 3 and not exact.chains_truncated
+    assert not [w for w in exact.warnings if "type chains" in w]
+    md = markdown_report(exact, "t")
+    assert "| Type names | 3 type chains, 0 named type information records" in md
+    assert export(exact)["type_chains_truncated"] is False
+    monkeypatch.setattr(recover_module, "MAX_TYPE_CHAINS", 2)
+    cut = analyze(chains, options=RecoverOptions(strings=False))
+    assert [n.address for n in cut.chains] == [0x1000, 0x1008] and cut.chains_truncated
+    assert "| Type names | at least 2 type chains, 0 named type information records" in markdown_report(cut, "t")
+    assert "at least 2 type chains" in plaintext_report(cut, "t")
+    assert export(cut)["type_chains_truncated"] is True and len(export(cut)["type_chains"]) == 2
+
+    layout = rtti.type_info_layout(8)
+    record = bytearray(layout["end"])
+    record[layout["size"]:layout["size"] + 8] = (64).to_bytes(8, "little")
+    record[layout["align"]:layout["align"] + 2] = (8).to_bytes(2, "little")
+    record[layout["name"]:layout["name"] + 8] = (0x900).to_bytes(8, "little")
+    infos = MemoryImage([Region(0x100, bytes(record) * 3), Region(0x900, b"RootObj\0")])
+    monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 3)
+    exact = analyze(infos, options=RecoverOptions(strings=False))
+    assert len(exact.type_infos) == 3 and not exact.type_infos_truncated
+    assert not [w for w in exact.warnings if "type information" in w]
+    assert export(exact)["type_infos_truncated"] is False
+    monkeypatch.setattr(recover_module, "MAX_TYPE_INFOS", 2)
+    cut = analyze(infos, options=RecoverOptions(strings=False))
+    assert cut.type_infos_truncated and "at least 2 named type information records" in markdown_report(cut, "t")
+    assert export(cut)["type_infos_truncated"] is True and len(export(cut)["type_infos"]) == 2
+
+
+def test_capped_string_counts_say_at_least():
+    """A string scan cut by max_strings printed its count as exact."""
+    from test_core_strings import v2
+    blob = b"".join(v2(f"text {i}") for i in range(6))
+    image = MemoryImage([Region(0x1000, blob)])
+    cut = analyze(image, (), RecoverOptions(max_strings=2))
+    assert cut.strings.truncated and len(cut.strings.strings) == 2
+    assert "at least 2 string literals (cap reached); only the first 2 string literals are reported" in cut.warnings
+    assert "| String literals | at least 2 (NimStringV2)" in markdown_report(cut, "t")
+    whole = analyze(image, (), RecoverOptions(max_strings=6))
+    assert not whole.strings.truncated and "| String literals | 6 (NimStringV2)" in markdown_report(whole, "t")

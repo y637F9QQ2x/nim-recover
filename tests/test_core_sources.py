@@ -289,3 +289,47 @@ def test_paths_with_spaces_are_kept_whole():
     # message words without a path separator before a bare file name are still cut off
     bare = find_source_paths(MemoryImage.from_bytes(b"\0error in tables.nim\0", 0x1000))
     assert [(s.address, s.path) for s in bare] == [(0x100a, "tables.nim")]
+
+
+def _many_paths(count):
+    return b"".join(f"/srv/proj/src/m{i}.nim".encode() + b"\0" for i in range(count))
+
+
+def test_source_path_scan_stops_at_its_limit(monkeypatch):
+    """The scan went on through every region after the limit was reached, only to throw the paths away."""
+    from nim_recover.core import sources
+    calls = {"n": 0}
+    real = sources._literal_characters
+
+    def counting(*args):
+        calls["n"] += 1
+        return real(*args)
+
+    monkeypatch.setattr(sources, "_literal_characters", counting)
+    image = MemoryImage([Region(0x1000, _many_paths(50)), Region(0x100000, _many_paths(50))])
+    found = find_source_paths(image, limit=3)
+    assert [s.path for s in found] == [f"/srv/proj/src/m{i}.nim" for i in range(3)] and calls["n"] == 3
+    assert find_source_paths(image, limit=0) == []
+    extra = find_source_paths(MemoryImage(), extra=[(1, b"one.nim"), (2, b"two.nim"), (3, b"three.nim")], limit=2)
+    assert [s.path for s in extra] == ["one.nim", "two.nim"]
+
+
+def test_analysis_says_when_source_paths_were_cut(monkeypatch):
+    """Paths past the cap were dropped without a warning, and the report gave the count as exact."""
+    from nim_recover.core import recover as recover_module
+    from nim_recover.core.report import export, markdown_report, metadata_summary, plaintext_report
+    image = MemoryImage([Region(0x1000, _many_paths(5))])
+    monkeypatch.setattr(recover_module, "MAX_SOURCE_PATHS", 5)
+    exact = analyze(image, ())
+    assert len(exact.sources) == 5 and not exact.sources_truncated
+    assert not [w for w in exact.warnings if "source paths" in w]
+    assert "| Source paths | 5 |" in markdown_report(exact, "t") and export(exact)["source_paths_truncated"] is False
+    monkeypatch.setattr(recover_module, "MAX_SOURCE_PATHS", 4)
+    cut = analyze(image, ())
+    assert [s.path for s in cut.sources] == [f"/srv/proj/src/m{i}.nim" for i in range(4)] and cut.sources_truncated
+    assert "at least 4 source paths (cap reached); only the first 4 source paths are reported" in cut.warnings
+    assert "| Source paths | at least 4 |" in markdown_report(cut, "t")
+    assert "at least 4" in plaintext_report(cut, "t")
+    data = export(cut)
+    assert data["source_paths_truncated"] is True and len(data["source_paths"]) == 4
+    assert metadata_summary(cut)["format"]                                   # the stored summary is unchanged

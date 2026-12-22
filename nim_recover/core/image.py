@@ -125,12 +125,16 @@ class MemoryImage:
     Regions are taken in address order (longer first for equal starts); the
     bytes of a region that an earlier-starting region already covers are
     dropped.  ``code`` holds ``(start, end)`` ranges of executable memory.
+    ``warnings`` says what the caller could not read into the image (a size
+    cap, a short read); the analysis repeats it, so its report and export
+    say that the analysis is partial.
     """
 
     def __init__(self, regions: Iterable[Region] = (), *, ptrsize: int = 8, big_endian: bool = False,
-                 code: Iterable[Tuple[int, int]] = ()) -> None:
+                 code: Iterable[Tuple[int, int]] = (), warnings: Iterable[str] = ()) -> None:
         if ptrsize not in (4, 8):
             raise ValueError(f"pointer size must be 4 or 8, not {ptrsize!r}")
+        self.warnings: Tuple[str, ...] = tuple(str(w) for w in warnings)
         self.ptrsize = ptrsize
         self.big_endian = bool(big_endian)
         prefix = ">" if big_endian else "<"

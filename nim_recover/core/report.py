@@ -13,7 +13,7 @@ from .rtti import RttiName, TypeInfo
 from .strings import KIND_V1, KIND_V2, NimString, StringScan, describe_value
 
 __all__ = [
-    "MAX_NAME", "MAX_REPORT_MODULES", "MAX_REPORT_STRINGS", "MAX_REPORT_TYPES", "METADATA_FORMAT", "METADATA_VERSION", "export",
+    "MAX_NAME", "MAX_REPORT_MODULES", "MAX_REPORT_SOURCES", "MAX_REPORT_STRINGS", "MAX_REPORT_TYPES", "METADATA_FORMAT", "METADATA_VERSION", "export",
     "function_names", "markdown_report", "merge_state", "metadata_summary", "plaintext_report", "read_state", "rtti_label",
     "sanitize_name", "string_label",
 ]
@@ -33,6 +33,8 @@ MAX_REPORT_STRINGS = 300
 MAX_REPORT_TYPES = 300
 #: Modules listed in a report (the export has all of them).
 MAX_REPORT_MODULES = 500
+#: Source paths listed in a report (the export has all of them).
+MAX_REPORT_SOURCES = 200
 _LABEL_CHARS = 40
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SLUG = re.compile(r"[^A-Za-z0-9]+")
@@ -121,16 +123,24 @@ def _summary_rows(analysis: NimAnalysis) -> List[Tuple[str, str]]:
     if analysis.strings is not None:
         scan = analysis.strings
         layout = {KIND_V1: "NimStringV1", KIND_V2: "NimStringV2"}.get(scan.kind, "none")
-        text = f"{len(scan.strings)} ({layout})"
+        lower = _at_least(scan.truncated)
+        text = f"{lower}{len(scan.strings)} ({layout})"
         if scan.refs:
-            text += f", {len(scan.refs)} NimStringV2 constants"
+            text += f", {lower}{len(scan.refs)} NimStringV2 constants"
         rows.append(("String literals", text))
     if "rtti" in analysis.decoded:
-        rows.append(("Type names", f"{len(analysis.chains)} type chains, {len(analysis.type_infos)} named type "
-                                   f"information records, {len(_nti_names(analysis))} named NTI symbols"))
+        chains = f"{_at_least(analysis.chains_truncated)}{len(analysis.chains)}"
+        infos = f"{_at_least(analysis.type_infos_truncated)}{len(analysis.type_infos)}"
+        rows.append(("Type names", f"{chains} type chains, {infos} named type information records, "
+                                   f"{len(_nti_names(analysis))} named NTI symbols"))
     if analysis.sources:
-        rows.append(("Source paths", str(len(analysis.sources))))
+        rows.append(("Source paths", f"{_at_least(analysis.sources_truncated)}{len(analysis.sources)}"))
     return rows
+
+
+def _at_least(truncated: bool) -> str:
+    """``"at least "`` for a count a cap cut short, else nothing."""
+    return "at least " if truncated else ""
 
 
 def _nti_names(analysis: NimAnalysis) -> List[Entry]:
@@ -183,7 +193,9 @@ def markdown_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[s
     if analysis.sources:
         out += ["", "## Source paths", ""]
         out += [f"- {_code(s.path)}" + (f" (Nim {_md(s.nim_version)})" if s.nim_version else "")
-                for s in analysis.sources[:200]]
+                for s in analysis.sources[:MAX_REPORT_SOURCES]]
+        if len(analysis.sources) > MAX_REPORT_SOURCES:
+            out += ["", f"{len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export."]
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
         out += ["", f"## String literals ({len(items)})", "", "| Address | Length | Value |", "|---|---:|---|"]
@@ -213,16 +225,23 @@ def plaintext_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[
         if len(modules) > MAX_REPORT_MODULES:
             out.append(f"  {len(modules) - MAX_REPORT_MODULES} more modules are in the export.")
     types = list(analysis.chains) + [info.name for info in analysis.type_infos]
-    if types:
+    nti = _nti_names(analysis)
+    if types or nti:
         out += ["", "Type information:"] + [f"  {n.address:#x}  {_chain_text(n)}" for n in types[:MAX_REPORT_TYPES]]
-        if len(types) > MAX_REPORT_TYPES:
-            out.append(f"  {len(types) - MAX_REPORT_TYPES} more type names are in the export.")
+        out += [f"  {e.address:#x}  {e.symbol.type_name}  (refc NTI symbol)"
+                for e in nti[:max(0, MAX_REPORT_TYPES - len(types))]]
+        if len(types) + len(nti) > MAX_REPORT_TYPES:
+            out.append(f"  {len(types) + len(nti) - MAX_REPORT_TYPES} more type names are in the export.")
     if analysis.sources:
-        out += ["", "Source paths:"] + [f"  {s.path}" for s in analysis.sources[:200]]
+        out += ["", "Source paths:"] + [f"  {s.path}" for s in analysis.sources[:MAX_REPORT_SOURCES]]
+        if len(analysis.sources) > MAX_REPORT_SOURCES:
+            out.append(f"  {len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export.")
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
         out += ["", f"String literals ({len(items)}):"]
         out += [f"  {i.address:#x}  {i.length:6d}  {describe_value(i.value, 120)}" for i in items[:MAX_REPORT_STRINGS]]
+        if len(items) > MAX_REPORT_STRINGS:
+            out.append(f"  {len(items) - MAX_REPORT_STRINGS} more literals are in the export.")
     return "\n".join(_CONTROL.sub("?", line) for line in out) + "\n"
 
 
@@ -305,9 +324,12 @@ def export(analysis: NimAnalysis, cancelled: Cancelled = None, progress: Progres
             "items": _string_items(strings, cancelled, progress)},
         "type_chains": [{"address": n.address, "text": n.text, "types": [t.qualified for t in n.chain]}
                         for n in analysis.chains],
+        "type_chains_truncated": analysis.chains_truncated,
         "type_infos": [_type_info_dict(i) for i in analysis.type_infos],
+        "type_infos_truncated": analysis.type_infos_truncated,
         "source_paths": [{"address": s.address, "path": s.path, "nim_version": s.nim_version}
                          for s in analysis.sources],
+        "source_paths_truncated": analysis.sources_truncated,
         "warnings": list(analysis.warnings),
     }
 

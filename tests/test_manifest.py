@@ -97,7 +97,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.4"
+    assert version == "1.0.5"
     from nim_recover import __version__
 
     assert __version__ == version
@@ -171,6 +171,17 @@ def test_prior_art_is_credited_humbly(manifest):
         assert not BOASTS.search(text), BOASTS.search(text)
     assert "no nimfilt code is used" in manifest["longdescription"]
     assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+
+
+def test_demangling_is_not_claimed_for_every_naming_scheme(manifest):
+    """The README limits the support (no NIFC ``name_i<n>`` names, MSVC names without parameters), so neither
+    the README nor the long description may claim every Nim naming scheme."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "`name_i<n>`" in readme
+    for text in (readme, manifest["longdescription"]):
+        assert not re.search(r"\bevery\s+Nim\s+naming\s+scheme", text, re.I)
+    assert "Demangles the Nim naming schemes of the compilers up to 2.4 (" in manifest["longdescription"]
+    assert "- **Demangling** of the Nim naming schemes listed below, following" in readme
 
 
 def test_no_machine_paths_in_shipped_files():

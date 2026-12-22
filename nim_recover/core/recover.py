@@ -25,7 +25,7 @@ from .known import STDLIB_BY_NAME, STDLIB_MODULES
 from .modulename import (CATEGORY_NIMBLE, CATEGORY_PROJECT, CATEGORY_STDLIB, STYLE_DIGITS, ModulePath, StyleVotes,
                          decode_unique_ords, simplify)
 from .rtti import MAX_TYPE_CHAINS, MAX_TYPE_INFOS, RttiName, TypeInfo, find_type_chains, find_type_infos
-from .sources import SourcePath, find_source_paths, stdlib_version
+from .sources import MAX_SOURCE_PATHS, SourcePath, find_source_paths, stdlib_version
 from .strings import MAX_LITERAL, MAX_STRINGS, StringScan, scan_strings
 
 __all__ = ["CATEGORY_LABELS", "Entry", "ModuleInfo", "NimAnalysis", "RecoverOptions", "SymbolInput", "analyze",
@@ -106,6 +106,11 @@ class NimAnalysis:
     ptrsize: int = 8
     big_endian: bool = False
     symbol_count: int = 0
+    #: Set when a cap left out type chains, type information records or source paths (the tuples above then hold
+    #: only the first ones; there are more).
+    chains_truncated: bool = False
+    type_infos_truncated: bool = False
+    sources_truncated: bool = False
 
     @property
     def is_nim(self) -> bool:
@@ -333,22 +338,31 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
             progress: Progress = None, cancelled: Cancelled = None) -> NimAnalysis:
     """Analyze ``image`` (the data sections, with the code ranges) and ``symbols``."""
     options = options or RecoverOptions()
-    warnings: List[str] = []
+    # what the caller could not read into the image (a size cap, a short read): the analysis is partial
+    warnings: List[str] = list(getattr(image, "warnings", ()))
     decoded: Set[str] = set()
     entries: List[Entry] = []
     style: Optional[str] = None
     style_reasons: List[str] = []
     chains: List[RttiName] = []
     infos: List[TypeInfo] = []
+    chains_truncated = infos_truncated = sources_truncated = False
     if options.rtti:
         if progress is not None:
             progress("Looking for run-time type information")
-        chains = find_type_chains(image, cancelled, MAX_TYPE_CHAINS)
-        if len(chains) >= MAX_TYPE_CHAINS:
-            warnings.append(f"only the first {MAX_TYPE_CHAINS} type chains are reported")
-        infos = find_type_infos(image, cancelled, MAX_TYPE_INFOS)
-        if len(infos) >= MAX_TYPE_INFOS:
-            warnings.append(f"only the first {MAX_TYPE_INFOS} type information records are reported")
+        # one record past each cap tells a cut list from one that holds exactly the cap
+        chains = find_type_chains(image, cancelled, MAX_TYPE_CHAINS + 1)
+        if len(chains) > MAX_TYPE_CHAINS:
+            chains_truncated = True
+            del chains[MAX_TYPE_CHAINS:]
+            warnings.append(f"at least {MAX_TYPE_CHAINS} type chains (cap reached); only the first "
+                            f"{MAX_TYPE_CHAINS} type chains are reported")
+        infos = find_type_infos(image, cancelled, MAX_TYPE_INFOS + 1)
+        if len(infos) > MAX_TYPE_INFOS:
+            infos_truncated = True
+            del infos[MAX_TYPE_INFOS:]
+            warnings.append(f"at least {MAX_TYPE_INFOS} type information records (cap reached); only the first "
+                            f"{MAX_TYPE_INFOS} type information records are reported")
         decoded.add("rtti")
     _check(cancelled)
     if options.symbols and symbols:
@@ -376,14 +390,21 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
                             max_strings=options.max_strings, progress=progress, cancelled=cancelled)
         if scan.truncated:
             if len(scan.strings) >= options.max_strings:
-                warnings.append(f"only the first {options.max_strings} string literals are reported")
+                warnings.append(f"at least {options.max_strings} string literals (cap reached); only the first "
+                                f"{options.max_strings} string literals are reported")
             else:
-                warnings.append("the string literal scan stopped at a limit")
+                warnings.append(f"the string literal scan stopped at a limit (cap reached); at least "
+                                f"{len(scan.strings)} string literals, more may exist")
         decoded.add("strings")
     _check(cancelled)
     sources: List[SourcePath] = []
     if options.strings or options.rtti:
-        sources = find_source_paths(image, cancelled=cancelled)
+        sources = find_source_paths(image, cancelled=cancelled, limit=MAX_SOURCE_PATHS + 1)
+        if len(sources) > MAX_SOURCE_PATHS:
+            sources_truncated = True
+            del sources[MAX_SOURCE_PATHS:]
+            warnings.append(f"at least {MAX_SOURCE_PATHS} source paths (cap reached); only the first "
+                            f"{MAX_SOURCE_PATHS} source paths are reported")
     _check(cancelled)
     markers = find_markers(image, cancelled)
     symbols_found = [e.symbol for e in entries]
@@ -400,4 +421,5 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
                         reasons=hints.reasons + (f"source paths of the standard library name Nim {path_version}",))
     return NimAnalysis(detection, hints, tuple(sorted(entries, key=lambda e: (e.address, e.symbol.raw))),
                        _modules(entries), scan, tuple(chains), tuple(infos), tuple(sources), tuple(warnings),
-                       frozenset(decoded), image.ptrsize, image.big_endian, len(symbols))
+                       frozenset(decoded), image.ptrsize, image.big_endian, len(symbols),
+                       chains_truncated, infos_truncated, sources_truncated)

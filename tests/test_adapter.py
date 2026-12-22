@@ -89,6 +89,32 @@ def test_image_size_cap_logs():
     assert any("larger than" in text for level, text, _g in bn.LOG if level == "warn")
 
 
+def test_image_size_cap_and_short_reads_reach_the_report_and_export(monkeypatch):
+    """A section left out by the size cap was only logged, and a short read was not mentioned at all: the report
+    and the export presented a partial analysis as a complete one."""
+    from nim_recover.core.report import export, markdown_report, plaintext_report
+    bv = nf.view("nim2.2.10-orc-c-linux64")
+    capped = adapter.image_from_view(bv, max_bytes=16)
+    assert capped.regions == () and capped.warnings
+    assert all("is not analyzed, so the analysis is partial" in w for w in capped.warnings)
+    analysis = analyze(capped, [])
+    assert set(capped.warnings) <= set(analysis.warnings)
+    assert capped.warnings[0] in export(analysis)["warnings"]
+    assert "## Warnings" in markdown_report(analysis, "t") and capped.warnings[0] in plaintext_report(analysis, "t")
+    whole = adapter.image_from_view(nf.view("nim2.2.10-orc-c-linux64"))
+    assert whole.warnings == () and not [w for w in analyze(whole, []).warnings if "partial" in w]
+
+    short = nf.view("nim2.2.10-orc-c-linux64")
+    real_read = short.read
+    monkeypatch.setattr(short, "read", lambda addr, length: real_read(addr, length)[:max(0, length - 8)])
+    bn.LOG.clear()
+    image = adapter.image_from_view(short)
+    assert image.regions and len(image.warnings) == len(image.regions)
+    assert all(w.startswith("only ") and "could be read" in w for w in image.warnings)
+    assert [t for level, t, _g in bn.LOG if level == "warn"] == list(image.warnings)
+    assert set(image.warnings) <= set(analyze(image, []).warnings)
+
+
 def test_view_symbols():
     bv = nf.view("nim2.4.2-orc-c-linux64")
     symbols = adapter.view_symbols(bv)
