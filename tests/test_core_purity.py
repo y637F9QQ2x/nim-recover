@@ -193,23 +193,49 @@ def test_tests_parse_with_python_3_10_grammar(path):
     assert not [type(n).__name__ for n in ast.walk(tree) if type(n).__name__ in POST_310_NODES]
 
 
+#: Names standard library modules gained after Python 3.10, per module.
+POST_310_NAMES = {
+    "typing": frozenset(FORBIDDEN_TYPING | {"get_overloads", "clear_overloads", "NoDefault", "get_protocol_members",
+                                            "is_protocol"}),
+    "datetime": frozenset({"UTC"}),
+    "enum": frozenset({"StrEnum", "verify", "EnumCheck", "ReprEnum", "global_enum", "member", "nonmember",
+                       "property"}),
+    "itertools": frozenset({"batched"}),
+    "hashlib": frozenset({"file_digest"}),
+    "contextlib": frozenset({"chdir"}),
+    "operator": frozenset({"call"}),
+    "math": frozenset({"cbrt", "exp2", "sumprod"}),
+}
+
+
 def post_310_library_uses(tree):
     """Uses of names the standard library gained after Python 3.10 (``typing.Self``, ``datetime.UTC``, ...).
 
     With ``from __future__ import annotations`` an annotation is never
     evaluated, so a 3.11 name in one passes a Python 3.10 test run silently.
+    A module imported under another name (``import typing as t``) is
+    followed through its alias, and a star import from one of the modules
+    of :data:`POST_310_NAMES` is reported, since the names it binds cannot
+    be told apart afterwards.
     """
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    aliases[a.asname] = a.name
+                else:
+                    top = a.name.split(".")[0]
+                    aliases[top] = top
     found = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "typing":
-            found += [f"typing.{a.name}" for a in node.names if a.name in FORBIDDEN_TYPING]
-        elif isinstance(node, ast.ImportFrom) and node.module == "datetime":
-            found += [f"datetime.{a.name}" for a in node.names if a.name == "UTC"]
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in POST_310_NAMES:
+            names = POST_310_NAMES[node.module]
+            found += [f"{node.module}.{a.name}" for a in node.names if a.name in names or a.name == "*"]
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "typing" and node.attr in FORBIDDEN_TYPING:
-                found.append(f"typing.{node.attr}")
-            elif node.value.id == "datetime" and node.attr == "UTC":
-                found.append("datetime.UTC")
+            module = aliases.get(node.value.id, node.value.id)
+            if node.attr in POST_310_NAMES.get(module, ()):
+                found.append(f"{module}.{node.attr}")
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
             found += [name for name in names if name.split(".")[0] == "tomllib"]
@@ -226,6 +252,12 @@ def test_no_names_added_to_the_standard_library_after_python_3_10(path):
     "import typing\ndef f() -> typing.LiteralString: ...", "from typing import assert_never",
     "import datetime\ndatetime.UTC", "from datetime import UTC", "import tomllib", "from tomllib import loads",
     "import typing\ntyping.reveal_type(1)",
+    # aliased modules, star imports and post-3.10 names of other modules
+    "import typing as t\nx: t.Self", "import datetime as dt\ndt.UTC", "from typing import *", "from datetime import *",
+    "from typing import get_overloads", "import typing\ntyping.NoDefault", "from enum import StrEnum",
+    "import enum as e\nclass C(e.StrEnum): ...", "from enum import verify, EnumCheck", "import itertools\nitertools.batched",
+    "from itertools import batched", "import hashlib as h\nh.file_digest", "from contextlib import chdir",
+    "import operator\noperator.call", "import math\nmath.cbrt(8.0)", "from math import sumprod",
 ])
 def test_the_post_310_check_catches_every_form(source):
     assert post_310_library_uses(ast.parse(source))
@@ -233,4 +265,7 @@ def test_the_post_310_check_catches_every_form(source):
 
 def test_the_post_310_check_accepts_names_python_3_10_has():
     source = "import typing, datetime\nfrom typing import Optional, Dict\nx: typing.Optional[int]\ndatetime.timezone.utc"
+    assert not post_310_library_uses(ast.parse(source))
+    source = ("import typing as t, enum as e, itertools as it\nfrom enum import Enum, IntFlag\nx: t.Optional[int]\n"
+              "class C(e.Enum): ...\nit.pairwise\nfrom math import isqrt\nfrom .typing import Self")
     assert not post_310_library_uses(ast.parse(source))

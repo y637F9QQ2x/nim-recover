@@ -123,18 +123,19 @@ def _summary_rows(analysis: NimAnalysis) -> List[Tuple[str, str]]:
     if analysis.strings is not None:
         scan = analysis.strings
         layout = {KIND_V1: "NimStringV1", KIND_V2: "NimStringV2"}.get(scan.kind, "none")
-        lower = _at_least(scan.truncated)
+        lower = _at_least(scan.truncated or analysis.image_partial)
         text = f"{lower}{len(scan.strings)} ({layout})"
         if scan.refs:
             text += f", {lower}{len(scan.refs)} NimStringV2 constants"
         rows.append(("String literals", text))
     if "rtti" in analysis.decoded:
-        chains = f"{_at_least(analysis.chains_truncated)}{len(analysis.chains)}"
-        infos = f"{_at_least(analysis.type_infos_truncated)}{len(analysis.type_infos)}"
+        chains = f"{_at_least(analysis.chains_truncated or analysis.image_partial)}{len(analysis.chains)}"
+        infos = f"{_at_least(analysis.type_infos_truncated or analysis.image_partial)}{len(analysis.type_infos)}"
         rows.append(("Type names", f"{chains} type chains, {infos} named type information records, "
                                    f"{len(_nti_names(analysis))} named NTI symbols"))
     if analysis.sources:
-        rows.append(("Source paths", f"{_at_least(analysis.sources_truncated)}{len(analysis.sources)}"))
+        rows.append(("Source paths",
+                     f"{_at_least(analysis.sources_truncated or analysis.image_partial)}{len(analysis.sources)}"))
     return rows
 
 
@@ -198,7 +199,8 @@ def markdown_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[s
             out += ["", f"{len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export."]
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
-        out += ["", f"## String literals ({_at_least(analysis.strings.truncated)}{len(items)})", "", "| Address | Length | Value |", "|---|---:|---|"]
+        lower = _at_least(analysis.strings.truncated or analysis.image_partial)
+        out += ["", f"## String literals ({lower}{len(items)})", "", "| Address | Length | Value |", "|---|---:|---|"]
         for item in items[:MAX_REPORT_STRINGS]:
             out.append(f"| {item.address:#x} | {item.length} | {_md(describe_value(item.value, 120))} |")
         if len(items) > MAX_REPORT_STRINGS:
@@ -238,7 +240,7 @@ def plaintext_report(analysis: NimAnalysis, title: str, applied: Sequence[Tuple[
             out.append(f"  {len(analysis.sources) - MAX_REPORT_SOURCES} more source paths are in the export.")
     if analysis.strings is not None and analysis.strings.strings:
         items = analysis.strings.strings
-        out += ["", f"String literals ({_at_least(analysis.strings.truncated)}{len(items)}):"]
+        out += ["", f"String literals ({_at_least(analysis.strings.truncated or analysis.image_partial)}{len(items)}):"]
         out += [f"  {i.address:#x}  {i.length:6d}  {describe_value(i.value, 120)}" for i in items[:MAX_REPORT_STRINGS]]
         if len(items) > MAX_REPORT_STRINGS:
             out.append(f"  {len(items) - MAX_REPORT_STRINGS} more literals are in the export.")
@@ -340,12 +342,16 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
     ``format`` and ``version`` (:data:`METADATA_FORMAT`, :data:`METADATA_VERSION`)
     identify the layout, so a later layout can be told from corrupt data.
     ``strings_truncated``, ``type_chains_truncated`` and
-    ``type_infos_truncated`` are true when a cap cut the count before them
-    short (the count is then a lower bound).  They were added to version 1
-    of the layout; a summary without them reads them as false.
+    ``type_infos_truncated`` are true when a cap of the scan, or of the
+    bytes read into the image, may have cut the count before them short
+    (the count is then a lower bound).  They were added to version 1 of
+    the layout; a summary stored without them does not say, and
+    :func:`read_state` leaves them out of it (unknown).
     """
     h = analysis.hints
     strings = analysis.strings
+    partial = analysis.image_partial
+    rtti_partial = partial and "rtti" in analysis.decoded
     return {
         "format": METADATA_FORMAT,
         "version": METADATA_VERSION,
@@ -358,12 +364,12 @@ def metadata_summary(analysis: NimAnalysis) -> Dict[str, object]:
         "symbols": len(analysis.entries),
         "modules": len(analysis.modules),
         "strings": len(strings.strings) if strings is not None else 0,
-        "strings_truncated": bool(strings.truncated) if strings is not None else False,
+        "strings_truncated": bool(strings.truncated or partial) if strings is not None else False,
         "string_kind": strings.kind if strings is not None else "",
         "type_chains": len(analysis.chains),
-        "type_chains_truncated": bool(analysis.chains_truncated),
+        "type_chains_truncated": bool(analysis.chains_truncated or rtti_partial),
         "type_infos": len(analysis.type_infos),
-        "type_infos_truncated": bool(analysis.type_infos_truncated),
+        "type_infos_truncated": bool(analysis.type_infos_truncated or rtti_partial),
         "decoded": sorted(analysis.decoded),
     }
 
@@ -393,6 +399,8 @@ def merge_state(previous: Optional[Dict[str, object]], current: Dict[str, object
             for field in fields:
                 if field in previous:
                     merged[field] = previous[field]
+                else:  # a flag an older summary did not store: unknown, not the value of a part that did not run
+                    merged.pop(field, None)
     merged["decoded"] = sorted(done | before)
     return merged
 
@@ -403,8 +411,11 @@ _STATE_FIELDS: Tuple[Tuple[str, type, object], ...] = (
     ("is_nim", bool, False), ("score", float, 0.0), ("nim_version", str, ""), ("version_range", str, ""),
     ("memory", str, ""), ("backend", str, ""), ("symbols", int, 0), ("modules", int, 0), ("strings", int, 0),
     ("string_kind", str, ""), ("type_chains", int, 0), ("type_infos", int, 0), ("decoded", list, None),
-    ("strings_truncated", bool, False), ("type_chains_truncated", bool, False), ("type_infos_truncated", bool, False),
 )
+#: Fields added to version 1 of the layout later.  A summary stored before them does not say whether a cap cut its
+#: counts, so :func:`read_state` leaves a missing one out (unknown) instead of reading it as false; a stored one of
+#: the wrong type reads as false, like any other corrupt field.
+_FLAG_FIELDS: Tuple[str, ...] = ("strings_truncated", "type_chains_truncated", "type_infos_truncated")
 
 
 def _state_field(value: object, kind: type, default: object) -> object:
@@ -440,6 +451,9 @@ def read_state(value: object) -> Optional[Dict[str, object]]:
 
     A field that is missing or of the wrong type gets its default
     (``False``, ``0``, ``""`` or an empty list), so corrupt data never raises.
+    The exception is a missing ``*_truncated`` flag (:data:`_FLAG_FIELDS`):
+    a summary stored before the flags existed does not know them, so they
+    stay out of the result (unknown).
     """
     if not isinstance(value, dict):
         return None
@@ -453,6 +467,9 @@ def read_state(value: object) -> Optional[Dict[str, object]]:
     state: Dict[str, object] = {"format": METADATA_FORMAT, "version": max(version, METADATA_VERSION)}
     for name, kind, default in _STATE_FIELDS:
         state[name] = _state_field(value.get(name), kind, default)
+    for name in _FLAG_FIELDS:
+        if name in value:
+            state[name] = _state_field(value[name], bool, False)
     return state
 
 

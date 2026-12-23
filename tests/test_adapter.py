@@ -393,8 +393,7 @@ def test_state_of_version_1_0_0_is_carried_over():
               "type_infos": 0, "decoded": ["rtti", "strings", "symbols"]}
     bv.store_metadata(adapter.LEGACY_METADATA_KEY, legacy)
     state = adapter.load_state(bv)
-    assert state == dict(legacy, format="nim-recover-state", version=1, strings_truncated=False,
-                         type_chains_truncated=False, type_infos_truncated=False)   # keys added later read as false
+    assert state == dict(legacy, format="nim-recover-state", version=1)   # flags added later stay unknown (absent)
     assert adapter.view_state_found(bv)
     with pytest.raises(KeyError):
         bv.query_metadata(adapter.METADATA_KEY)              # reading changes nothing in the database

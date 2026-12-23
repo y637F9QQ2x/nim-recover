@@ -469,6 +469,38 @@ def test_read_state_on_random_values():
     assert read > ITERATIONS // 4
 
 
+def test_read_state_on_random_truncation_flags():
+    """The optional *_truncated flags: a stored one always reads as a bool, a missing one stays missing."""
+    from nim_recover.core.report import _FLAG_FIELDS
+
+    rng = random.Random(23)
+    read = 0
+    for _ in range(ITERATIONS):
+        value = _random_state(rng)
+        if not isinstance(value, dict):
+            continue
+        for name in _FLAG_FIELDS:
+            if rng.random() < 0.6:
+                value[name] = rng.choice([True, False, _random_json_like(rng)])
+        state = read_state(value)
+        if state is None:
+            continue
+        read += 1
+        for name in _FLAG_FIELDS:
+            if name in value:
+                assert type(state[name]) is bool and state[name] is (value[name] is True), (name, value[name])
+            else:
+                assert name not in state
+        assert read_state(state) == state
+        other = read_state(_random_state(rng)) if rng.random() < 0.5 else None
+        merged = merge_state(other, state)
+        assert all(type(merged[name]) is bool for name in _FLAG_FIELDS if name in merged)
+        merged = merge_state(state, dict(state, decoded=[]))
+        for name in _FLAG_FIELDS:
+            assert (name in merged) == (name in state)
+    assert read > ITERATIONS // 4
+
+
 @pytest.mark.parametrize("limit", [0, 1])
 def test_limits_raise_only_limit_errors(limit):
     with pytest.raises(LimitError):

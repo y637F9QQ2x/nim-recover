@@ -334,14 +334,20 @@ def test_plaintext_report_lists_the_nti_type_names():
     assert "Type information:" in plaintext_report(only_nti, "t")
 
 
-def test_read_state_defaults_the_truncation_flags_of_older_summaries():
-    """Summaries stored before the *_truncated keys existed read them as false; stored values are kept."""
+def test_read_state_leaves_the_truncation_flags_of_older_summaries_unknown():
+    """Summaries stored before the *_truncated keys existed do not say whether a cap cut their counts.
+
+    Reading the missing flags as false made a capped count of 1.0.0 to 1.0.5 read as exact; they stay out
+    (unknown).  Stored values are kept; a stored value of the wrong type reads as false.
+    """
     summary = metadata_summary(_analysis())
     older = {k: v for k, v in summary.items() if not k.endswith("_truncated")}
     state = read_state(older)
-    assert state == summary
-    assert state["strings_truncated"] is False and state["type_chains_truncated"] is False
-    assert state["type_infos_truncated"] is False
+    assert state == older
+    assert not {"strings_truncated", "type_chains_truncated", "type_infos_truncated"} & set(state)
+    assert read_state(state) == state
+    legacy = {k: v for k, v in older.items() if k not in ("format", "version")}           # 1.0.0: no layout marker
+    assert read_state(legacy) == older
     flagged = dict(summary, strings_truncated=True, type_chains_truncated=True, type_infos_truncated=True)
     assert read_state(flagged) == flagged
     assert read_state(dict(summary, strings_truncated="yes", type_infos_truncated=1))["strings_truncated"] is False
@@ -361,3 +367,67 @@ def test_merge_state_carries_the_truncation_flags_with_their_part():
     merged = merge_state(previous, redone)
     assert merged["strings_truncated"] is False and merged["type_chains_truncated"] is False
     assert merged["type_infos_truncated"] is False
+
+
+def test_merge_state_does_not_turn_an_unknown_truncation_flag_into_false():
+    """A part carried over from a summary stored before the flags existed keeps them unknown (absent)."""
+    from nim_recover.core.report import merge_state
+
+    full = dict(metadata_summary(_analysis()), strings=200000, type_chains=50000)
+    older = read_state({k: v for k, v in full.items() if not k.endswith("_truncated")})
+    current = dict(metadata_summary(_analysis(strings=False, rtti=False)), decoded=["symbols"])
+    assert current["strings_truncated"] is False                     # the part did not run in this summary
+    merged = merge_state(older, current)
+    assert merged["strings"] == 200000 and merged["type_chains"] == 50000
+    assert not {"strings_truncated", "type_chains_truncated", "type_infos_truncated"} & set(merged)
+    assert read_state(merged) == merged
+    strings_redone = dict(metadata_summary(_analysis(rtti=False)), decoded=["strings"])
+    merged = merge_state(older, strings_redone)
+    assert merged["strings_truncated"] is False                      # known again: this run decoded the strings
+    assert "type_chains_truncated" not in merged and "type_infos_truncated" not in merged
+
+
+def _partial_analysis(**options):
+    """:func:`_analysis` over an image the caller could not read in full (a size cap or a short read)."""
+    whole = _analysis(**options)
+    head = RUNTIME + b"|unknown.main.Dog:ObjectType|RootObj|\0/x/nim-2.0.16/lib/system.nim\0"
+    head += b"\0" * (-len(head) % 8)
+    image = MemoryImage([Region(0x8000, head + v2("Hello | *world*") + v2("tab\there") * 2)],
+                        warnings=["read only the first 64 bytes of the view (cap reached)"])
+    symbols = [SymbolInput(e.address, e.symbol.raw, e.is_function) for e in whole.entries]
+    return whole, analyze(image, symbols, RecoverOptions(**options))
+
+
+def test_a_partial_image_marks_its_counts_as_lower_bounds():
+    """The *_truncated flags and the report counts ignored a cap on the bytes read into the image."""
+    whole, partial = _partial_analysis()
+    assert not whole.image_partial and partial.image_partial
+    assert "read only the first 64 bytes of the view (cap reached)" in partial.warnings
+    exact = metadata_summary(whole)
+    assert exact["strings_truncated"] is False and exact["type_chains_truncated"] is False
+    assert exact["type_infos_truncated"] is False
+    summary = metadata_summary(partial)
+    assert summary["strings"] == exact["strings"] and summary["type_chains"] == exact["type_chains"]
+    assert summary["strings_truncated"] is True and summary["type_chains_truncated"] is True
+    assert summary["type_infos_truncated"] is True
+    assert read_state(summary) == summary
+    md = markdown_report(partial, "t")
+    count = len(partial.strings.strings)
+    assert f"## String literals (at least {count})" in md
+    assert f"| String literals | at least {count} (NimStringV2) |" in md
+    assert f"| Source paths | at least {len(partial.sources)} |" in md and partial.sources
+    assert "| Type names | at least 1 type chains, at least 0 named type information records" in md
+    text = plaintext_report(partial, "t")
+    assert f"String literals (at least {count}):" in text and "at least 1 type chains" in text
+    assert "at least" not in markdown_report(whole, "t") and "at least" not in plaintext_report(whole, "t")
+
+
+def test_a_partial_image_flags_only_the_parts_that_ran():
+    """A part that did not run has no count to qualify: its flag stays false (merge_state fills it from before)."""
+    _whole, strings_only = _partial_analysis(rtti=False)
+    summary = metadata_summary(strings_only)
+    assert summary["strings_truncated"] is True
+    assert summary["type_chains_truncated"] is False and summary["type_infos_truncated"] is False
+    _whole, rtti_only = _partial_analysis(strings=False)
+    summary = metadata_summary(rtti_only)
+    assert summary["strings_truncated"] is False and summary["type_chains_truncated"] is True

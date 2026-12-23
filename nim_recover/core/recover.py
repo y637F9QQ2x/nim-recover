@@ -111,6 +111,9 @@ class NimAnalysis:
     chains_truncated: bool = False
     type_infos_truncated: bool = False
     sources_truncated: bool = False
+    #: Set when the caller could not read all of the data into the image (a size cap, a short read): every count
+    #: taken from the image (string literals, type names, source paths) may then be a lower bound.
+    image_partial: bool = False
 
     @property
     def is_nim(self) -> bool:
@@ -340,6 +343,7 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
     options = options or RecoverOptions()
     # what the caller could not read into the image (a size cap, a short read): the analysis is partial
     warnings: List[str] = list(getattr(image, "warnings", ()))
+    image_partial = bool(warnings)
     decoded: Set[str] = set()
     entries: List[Entry] = []
     style: Optional[str] = None
@@ -422,4 +426,4 @@ def analyze(image: MemoryImage, symbols: Sequence[SymbolInput] = (), options: Op
     return NimAnalysis(detection, hints, tuple(sorted(entries, key=lambda e: (e.address, e.symbol.raw))),
                        _modules(entries), scan, tuple(chains), tuple(infos), tuple(sources), tuple(warnings),
                        frozenset(decoded), image.ptrsize, image.big_endian, len(symbols),
-                       chains_truncated, infos_truncated, sources_truncated)
+                       chains_truncated, infos_truncated, sources_truncated, image_partial)
