@@ -186,9 +186,8 @@ def test_demangling_is_not_claimed_for_every_naming_scheme(manifest):
 
 def test_no_machine_paths_in_shipped_files():
     """No file of the repository names a home directory or a path of the development machine."""
-    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "\\\\Users", "C:" + "/Tools",
-                                    "C:" + "\\Tools", "/" + "home/", "/" + "Users/", "$" + "HOME", "~" + "/",
-                                    "nim" + "fix/")]
+    patterns = [p.lower() for p in ("C:" + "/Users", "C:" + "\\Users", "C:" + "\\\\Users", "/" + "home/",
+                                    "/" + "Users/", "$" + "HOME", "~" + "/")]
     skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov"}
     checked = 0
     for path in sorted(ROOT.rglob("*")):

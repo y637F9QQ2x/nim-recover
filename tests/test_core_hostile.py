@@ -54,7 +54,7 @@ OLD_SUFFIX = re.compile(r"(\.[A-Za-z_][A-Za-z0-9_]*(?:\.\d+)*|\.\d+)+$")
 OLD_QUALIFIED = re.compile(r"^(?P<package>[A-Za-z0-9_\x80-\U0010ffff.-]+?)\.(?P<module>[A-Za-z\x80-\U0010ffff]"
                            r"[A-Za-z0-9_\x80-\U0010ffff]*)\.(?P<name>[^|\x00]+)$")
 PIECES = [b".nim", b".nim\x00", b".nim(", b".nim:", b"\x00", b"(", b":", b" ", b"/", b"a", b"ab", b"abc", b"\x1f",
-          b"\x7f", "字".encode(), b"\xff", b"x" * 300, b"y" * 1100, b"..", b"lib/", b"|", b"@", b"\n", b"\t"]
+          b"\x7f", "\u5b57".encode(), b"\xff", b"x" * 300, b"y" * 1100, b"..", b"lib/", b"|", b"@", b"\n", b"\t"]
 
 
 def _seq_id(index):
@@ -190,7 +190,7 @@ def _mentions_perf(node):
 
 
 def test_wall_clock_comparisons_are_gated():
-    """Every comparison of a clock reading in the tests runs only with NIM_RECOVER_PERF (the suite's hard rule)."""
+    """Every comparison of a clock reading in the tests runs only with NIM_RECOVER_PERF; by default no wall-clock bound applies."""
     ungated = []
     for path in sorted(Path(__file__).resolve().parent.glob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -253,7 +253,7 @@ def test_non_ascii_digits_in_itanium_symbols(symbol):
 
 #: Characters that str.isdigit/isupper/isalnum accept but int() or the ASCII grammars do not (a symbol "_Z²a"
 #: made demangle, and with it the whole analysis, raise ValueError).
-UNICODE = "²³¹٠١٢٣٤٥٦٧٨٩۵߃०१२३৩੩௧౩໓၃႓៣᠓᥇᧑᪃᭓᮳᱃꘠꣑꤁ꧡ꩑꯰０１２①⑴⒈ÄÖÜßÆØÅĀŊǅᾈΣЖ字é😀\u200b\u00a0"
+UNICODE = "²³¹٠١٢٣٤٥٦٧٨٩۵߃०१२३৩੩௧౩໓၃႓៣᠓᥇᧑᪃᭓᮳᱃꘠꣑꤁\ua9e1꩑꯰０１２①⑴⒈ÄÖÜßÆØÅĀŊǅᾈΣ\u0416\u5b57é😀\u200b\u00a0"
 ASCII = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@?$.|:-/"
 PREFIXES = ["", "_Z", "_ZN", "_ZL", "__Z", "?", "TM__", "NTI", "NTIv2__", "Marker_ty", "at", "atm", "stdlib_",
             "Nim_OfCheck_CACHE", "tyObject_", "|", "unknown.", "nim-"]
@@ -362,7 +362,7 @@ def test_describe_value_matches_the_bytewise_reading(window, monkeypatch):
         monkeypatch.setattr(strings, "_DESCRIBE_WINDOW", window)
     rng = random.Random(23)
     pieces = [bytes([b]) for b in range(256)] + [
-        "字é😀".encode(), "é".encode()[:1], "😀".encode()[:3], b"\xed\xa0\x80", b"\xc0\x80", b"\xf4\x90\x80\x80",
+        "\u5b57é😀".encode(), "é".encode()[:1], "😀".encode()[:3], b"\xed\xa0\x80", b"\xc0\x80", b"\xf4\x90\x80\x80",
         b"\xe0\x80\x80", b"\xf0\x80\x80\x80", b"\\x41", b"\\\\"]
     for _ in range(20000):
         value = b"".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))

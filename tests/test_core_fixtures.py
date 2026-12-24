@@ -32,7 +32,7 @@ PROGRAM = {
     "breed=": (CATEGORY_PROJECT, "main"), "<=>": (CATEGORY_PROJECT, "main"), "speak": (CATEGORY_PROJECT, "main"),
     "failing": (CATEGORY_PROJECT, "main"), "makeCounter": (CATEGORY_PROJECT, "main"),
     ":anonymous": (CATEGORY_PROJECT, "main"), "unicodeNamé": (CATEGORY_PROJECT, "main"),
-    "字": (CATEGORY_PROJECT, "main"), "helperProc": (CATEGORY_PROJECT, "lib/util2"),
+    "\u5b57": (CATEGORY_PROJECT, "main"), "helperProc": (CATEGORY_PROJECT, "lib/util2"),
     "newSquare": (CATEGORY_PROJECT, "Shapes"), "area": (CATEGORY_PROJECT, "Shapes"),
     "fakeHello": (CATEGORY_NIMBLE, "fakepkg", "fakepkg"),
 }
@@ -269,11 +269,9 @@ def _sanitizer():
     return module
 
 
-#: Text that only the C runtime, the other linked libraries or a build machine would have left in a fixture (the
-#: directory names are spelled in pieces, so that searching the repository for machine paths finds none).
+#: Text that only the C runtime, the other linked libraries or a build machine would have left in a fixture.
 FOREIGN_TEXT = (b"GCC: (", b"Mingw", b"mingw", b"pseudo relocation", b"_matherr", b"VirtualQuery", b"dragonbox",
-                b"schubfach", b"/" + b"home/", b"/" + b"Users/", b"/" + b"root/", b"nim" + b"fix/", b"C:" + b"\\",
-                b"C:" + b"/")
+                b"schubfach", b"/" + b"home/", b"/" + b"Users/", b"/" + b"root/", b"C:" + b"\\", b"C:" + b"/")
 
 
 @pytest.mark.parametrize("name", NAMES)

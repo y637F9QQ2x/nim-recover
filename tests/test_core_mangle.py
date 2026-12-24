@@ -20,7 +20,7 @@ KNOWN = [
     ("=destroy", "eqdestroy_"),
     ("=trace", "eqtrace_"),
     ("unicodeNamé", "unicodeNamXC3XA9_"),
-    ("字", "XE5XADX97_"),
+    ("\u5b57", "XE5XADX97_"),
     ("..<", "dotdotlt_"),
     ("->", "minusgt_"),
     ("@", "at_"),
@@ -78,8 +78,8 @@ def test_setters_and_prefixes_prefer_the_common_reading():
 
 
 def test_hex_escapes_win_over_the_letter_x():
-    assert unmangle("XE5XADX97_").name == "字"
-    assert unmangle("cafXC3XA9eq_").name in ("café=", "caféeq")  # genuinely ambiguous; both are valid
+    assert unmangle("XE5XADX97_").name == "\u5b57"
+    assert unmangle("cafXC3XA9eq_").name in ("café=", "caféeq")  # ambiguous: both readings are valid
     # an escape that would be a control character is read as letters
     assert unmangle("X11initeq_").name == "X11init="
 
